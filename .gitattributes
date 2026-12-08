@@ -1,0 +1,2 @@
+bin/image-cri-shim binary
+*.tar.gz binary

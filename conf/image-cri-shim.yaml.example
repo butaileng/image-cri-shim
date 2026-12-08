@@ -1,0 +1,23 @@
+# image-cri-shim 配置示例（install.sh 会自动生成 /etc/image-cri-shim.yaml，一般不需要手动用这个文件）
+#
+# 字段说明：
+#   shim    : 给 kubelet 用的 socket 路径（kubelet --image-service-endpoint 指向它）
+#   cri     : 后端容器运行时的 socket（containerd / crio）
+#   address : 优先使用的私有镜像仓库地址，yaml 里的短镜像名会被补全成 <address>/<name>:<tag>
+#   force   : true = 不等 CRI 就绪先启动 shim（推荐 true，避免 kubelet 先起来时 shim 还没监听）
+#   debug   : 输出更详细日志
+#   timeout : 单次镜像操作超时
+#   auth    : 访问 address 的凭据 user:password（可省略）
+#   registries: 可选，配置多个仓库（按顺序尝试）
+shim: /var/run/image-cri-shim.sock
+cri: /run/containerd/containerd.sock
+address: http://sealos.hub:5000
+force: true
+debug: false
+timeout: 15m
+auth: admin:passw0rd
+
+# 多仓库示例（需要时取消注释）
+# registries:
+# - address: http://172.18.1.38:5000
+#   auth: admin:passw0rd

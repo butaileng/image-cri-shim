@@ -1,0 +1,8 @@
+# 构建产物
+dist/
+*.tar.gz
+*.sha256
+
+# 临时
+*.log
+.DS_Store
