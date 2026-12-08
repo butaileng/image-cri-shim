@@ -1,100 +1,96 @@
-# image-cri-shim 离线一键安装包
+# image-cri-shim 离线一键安装包（集群版）
 
-把 [labring/image-cri-shim](https://github.com/labring/image-cri-shim) 做成**不依赖 sealos、不联网**的一键部署包，用于给**已经用其它工具（kubeadm / kubeasz / kubespray / 二进制 / k3s 等）装好的 Kubernetes 节点**补上 `image-cri-shim` 服务。
+不依赖 sealos、不联网，一条命令给**整个 Kubernetes 集群的所有节点**补上 `image-cri-shim` 服务。
 
-> 背景：sealos 安装集群时会自动带上 `image-cri-shim`（`sealos run kubernetes:...` 的 `init-shim.sh`）。换成别的工具装 k8s 之后，`kubelet --image-service-endpoint` 直接指向 containerd，于是 yaml 里的**短镜像名**（`nginx:1.24.0`、`myapp:v1`）不会自动补成私有仓库地址，拉取就会 404。这个包就是干这件事的。
+> 背景：sealos 装集群时会自带 `image-cri-shim`；换成 kubeadm / kubeasz / kubespray / 二进制 等方式装 k8s 之后就没有了，于是 yaml 里的**短镜像名**（`nginx:1.24.0`、`myapp:v1`）不会自动补成私有仓库地址，拉取直接 404。
+
+| 分支 | 架构 | 适用 |
+|---|---|---|
+| [`x86`](https://github.com/butaileng/image-cri-shim/tree/x86) | linux/amd64 | x86_64 节点（`uname -m` = `x86_64`） |
+| [`arm`](https://github.com/butaileng/image-cri-shim/tree/arm) | linux/arm64 | ARM64 节点（`uname -m` = `aarch64`） |
+
+包内带 `ARCH` 标记，装错架构会直接报错并提示换分支。
 
 ---
 
 ## 它解决什么问题
 
-假设私有仓库是 `sealos.hub:5000`，里面只有 `sealos.hub:5000/nginx:1.24.0`。
+私有仓库 `sealos.hub:5000` 里只有 `sealos.hub:5000/nginx:1.24.0`：
 
 | 没有 shim | 有 shim |
 |---|---|
-| yaml 必须写全 `sealos.hub:5000/nginx:1.24.0`，写 `nginx:1.24.0` 会 `ErrImagePull` | yaml 写 `nginx:1.24.0` 也行，shim 自动补成 `sealos.hub:5000/nginx:1.24.0` 并注入仓库凭据 |
+| yaml 必须写全 `sealos.hub:5000/nginx:1.24.0` | yaml 写 `nginx:1.24.0` 就行，shim 自动补全并注入仓库凭据 |
 | 换仓库要改一堆 yaml | 只改 shim 的 `address` |
 
-原理：shim 在 kubelet 与 containerd 之间插一层，只代理 CRI 的 **ImageService**（`ImageStatus` / `PullImage` / `RemoveImage`），把镜像名重写成“私有仓库里存在的那个名字”再交给 containerd；`RuntimeService`（创建/启动容器、日志、exec）**不代理**，仍然直连 containerd。
+原理：shim 在 kubelet 与 containerd 之间插一层，只代理 CRI 的 **ImageService**（`ImageStatus`/`PullImage`/`RemoveImage`），把镜像名重写成“私有仓库里存在的那个名字”再交给 containerd。`RuntimeService`（建容器、日志、exec）**不代理**，仍直连 containerd。
 
-⚠️ 重要边界：shim 只做“**前缀补全 + 仓库里 manifest 存在性校验**”，**不做层/digest 匹配**。仓库里不存在的名字，照样拉不到。想让新名字复用已有层，正确做法是在仓库里给同一 manifest 加个 tag（`crane copy` / `nerdctl tag && nerdctl push`，层不会重传）。
-
----
-
-## 包内容
-
-```
-image-cri-shim-offline/
-├── install.sh                        # 一键安装（交互 / -y 无人值守 / --dry-run）
-├── uninstall.sh                      # 卸载 + 还原 kubelet
-├── check.sh                          # 体检（只读）
-├── make-package.sh                   # 重新打 tar.gz
-├── VERSION
-├── bin/image-cri-shim                # 静态二进制，linux/amd64，5.0.1-2b74a1281
-└── conf/image-cri-shim.yaml.example  # 配置参考（install.sh 会自动生成正式配置）
-```
-
-`bin/image-cri-shim` 是 Go 静态编译的单文件（17 MB，无动态依赖），支持 CRI API v1 与 v1alpha2。
+⚠️ 边界：shim 只做“**前缀补全 + 仓库里 manifest 存在性校验**”，不做层/digest 匹配。仓库里不存在的名字照样拉不到。
 
 ---
 
-## 快速开始
+## 快速开始（集群一键）
+
+在**任意一台能执行 `kubectl` 的节点**上：
 
 ```bash
-tar -xzf image-cri-shim-offline-1.0.0-amd64.tar.gz
-cd image-cri-shim-offline-1.0.0-amd64
-chmod +x install.sh uninstall.sh check.sh
+tar -xzf image-cri-shim-offline-1.1.0-amd64.tar.gz
+cd image-cri-shim-offline-1.1.0-amd64
 
-# 1) 先看一眼要做什么（不落盘）
-./install.sh --dry-run
-
-# 2) 交互安装
 ./install.sh
-#   私有仓库地址 [http://sealos.hub:5000]: http://sealos.hub:5000
-#   仓库账号密码 user:pass（留空不注入）: admin:passw0rd
-#   容器运行时 socket（留空自动探测）:
-#   挂载方式 flag|config|both|auto: auto
-#   确认开始安装? [y/N]: y
-
-# 3) 体检
-./check.sh
 ```
 
-无人值守（Ansible / 批量脚本）：
+执行过程：
+
+1. 自动 `kubectl get nodes` 列出**所有节点 IP**
+2. **交互提示输入一次机器密码**（所有节点相同）
+3. 自动打包 → scp 分发 → 逐台安装（含本机）
+4. 打印汇总表
+
+仓库地址和凭据**已内置**：`http://sealos.hub:5000` / `admin:passw0rd`，无需输入，也**没有二次确认**。
+
+先演练一遍（只打印，不改系统）：
 
 ```bash
-./install.sh -a http://sealos.hub:5000 -u admin:passw0rd -y
+./install.sh --dry-run
+```
+
+不想用 kubectl，或只想装部分节点：
+
+```bash
+./install.sh --nodes 10.0.0.11,10.0.0.12
+./install.sh --only 10.0.0.12              # 全量发现、只装这一台
+./install.sh --ssh-key /root/.ssh/id_rsa    # 免密，不问密码
 ```
 
 ---
 
 ## 参数
 
+### 集群入口 `install.sh`
+
 | 参数 | 说明 | 默认 |
 |---|---|---|
-| `-a, --address URL` | 私有镜像仓库地址 | `http://sealos.hub:5000` |
-| `-u, --auth USER:PASS` | 仓库凭据，留空则不注入 | 空 |
-| `--cri PATH` | 容器运行时 socket | 自动探测 containerd / k3s / rke2 / crio |
-| `--shim-sock PATH` | shim 监听 socket | `/var/run/image-cri-shim.sock` |
-| `--timeout DUR` | 镜像操作超时 | `15m` |
-| `--debug BOOL` | shim 调试日志 | `false` |
-| `--method M` | 怎么挂到 kubelet：`flag` / `config` / `both` / `auto` | `auto`（= `flag`） |
-| `--no-restart-kubelet` | 改完不重启 kubelet（维护窗口用） | 关 |
-| `-y, --yes` | 全部默认值，不交互 | 关 |
-| `--dry-run` | 只打印动作，不改系统 | 关 |
-| `--rollback` | 回滚（等价 `uninstall.sh`） | 关 |
+| （无） | 从 `kubectl get nodes` 取全部节点，交互问密码 | — |
+| `--nodes IP1,IP2` | 手工指定节点 | 从 kubectl 取 |
+| `--only IP1,IP2` | 只处理其中几台 | 全部 |
+| `--ssh-user` / `--ssh-port` | SSH 用户/端口 | `root` / `22` |
+| `--ssh-pass PASS` | 直接给密码（不给则交互输入） | 交互 |
+| `--ssh-key PATH` | 用密钥免密 | 无 |
+| `--dry-run` | 全程演练，节点上不落盘 | 关 |
+| `-a` / `-u` | 覆盖仓库地址 / 凭据 | 已内置 |
 
-也支持环境变量：`ADDRESS` `AUTH` `CRI_SOCK` `SHIM_SOCK` `METHOD` `TIMEOUT` `DEBUG` `FORCE`。
+### 单节点 `install-node.sh`（被自动调用）
 
-### 两种挂载方式怎么选
-
-- `flag`（默认）：新增 `/etc/systemd/system/kubelet.service.d/99-image-cri-shim.conf`，**覆盖 ExecStart 并追加** `--image-service-endpoint`。不动任何已有 dropin，`kubeadm upgrade` 重写 `10-kubeadm.conf` 也不会把它冲掉。
-- `config`：改 `/var/lib/kubelet/config.yaml` 的 `imageServiceEndpoint`（kubelet ≥ 1.24 支持）。
-- `both`：两处都写，双保险（sealos 装出来的机器就是这种状态）。
+| 参数 | 说明 |
+|---|---|
+| `-y` | 全默认、不交互 |
+| `--method flag\|config\|both` | kubelet 挂载方式，默认 `flag` |
+| `--cri PATH` | 指定运行时 socket（默认自动探测） |
+| `--no-restart-kubelet` | 改完不重启 kubelet |
 
 ---
 
-## 安装器到底改了什么
+## 安装器改了什么
 
 | 路径 | 动作 |
 |---|---|
@@ -102,30 +98,27 @@ chmod +x install.sh uninstall.sh check.sh
 | `/etc/image-cri-shim.yaml` | 生成配置（**0600**，含仓库凭据） |
 | `/etc/systemd/system/image-cri-shim.service` | 生成 unit 并 `enable --now` |
 | `/etc/systemd/system/kubelet.service.d/99-image-cri-shim.conf` | 新增（`flag`/`both` 方式） |
-| `/var/lib/kubelet/config.yaml` | 追加/替换 `imageServiceEndpoint`（`config`/`both` 方式） |
-| `/var/lib/image-cri-shim/backup/<时间戳>/` | **改动前自动备份**（原配置、原 unit、kubelet dropin 目录、config.yaml、旧二进制） |
-| `/var/lib/image-cri-shim/install.state` | 记录备份路径与安装方式，供卸载还原 |
+| `/var/lib/kubelet/config.yaml` | 追加/替换 `imageServiceEndpoint`（`config`/`both`） |
+| `/var/lib/image-cri-shim/backup/<时间戳>/` | **改动前自动备份** |
+| `/var/lib/image-cri-shim/install.state` | 记录备份路径与方式，供卸载还原 |
 
-幂等：重复执行只会补齐缺失项，不会重复追加。
+幂等：重复执行只补缺失项；`kubeadm upgrade` 后重跑一次即可。
 
 ---
 
 ## 验证
 
 ```bash
-./check.sh                 # 一次性体检
+./check.sh                 # 当前机器体检（服务/socket/接线/功能/日志）
 systemctl status image-cri-shim
 journalctl -u image-cri-shim -f
-# 期望看到： image: nginx:1.24.0, newImage: sealos.hub:5000/nginx:1.24.0, action: ImageStatus
+# 期望： image: nginx:1.24.0, newImage: sealos.hub:5000/nginx:1.24.0, action: ImageStatus
 ```
-
-手工验证：
 
 ```bash
 S=unix:///var/run/image-cri-shim.sock
-crictl -r $S -i $S images | head            # 能列出来说明代理通了
-crictl -r $S -i $S inspecti nginx:1.24.0    # 短名能被解析
-kubectl run t --image=nginx:1.24.0 --restart=Never
+crictl -r $S -i $S images | head
+crictl -r $S -i $S inspecti nginx:1.24.0
 ```
 
 ---
@@ -133,75 +126,51 @@ kubectl run t --image=nginx:1.24.0 --restart=Never
 ## 卸载 / 回滚
 
 ```bash
-./uninstall.sh          # 停止并删除 shim，删除 99-*.conf，还原 config.yaml，重启 kubelet
-./uninstall.sh --purge  # 连 /var/lib/image-cri-shim 备份一起删
+./uninstall.sh            # 同样按 kubectl 节点范围逐台回滚
+./uninstall.sh --purge    # 连备份目录一起删
 ```
 
-卸载后 kubelet 恢复成“镜像服务直连 containerd”，行为与安装前一致。
-
----
-
-## 多节点批量
-
-**每个 node 都要装**（master 如果也跑 Pod 也要装）：
-
-```bash
-for h in 172.16.100.14 172.16.100.15 172.16.100.17; do
-  scp -r image-cri-shim-offline-1.0.0-amd64 root@$h:/root/
-  ssh root@$h 'cd /root/image-cri-shim-offline-1.0.0-amd64 && ./install.sh -a http://sealos.hub:5000 -u admin:passw0rd -y'
-done
-```
-
-建议逐台滚动执行（会重启 kubelet，约 10~30 秒）。
+回滚内容：停服删单元/二进制/配置 → 删除 `99-image-cri-shim.conf` → 还原 `config.yaml` → 重启 kubelet。
 
 ---
 
 ## 常见问题
 
-**1. 装完 Pod 还是 ErrImagePull？**
-先看 `journalctl -u image-cri-shim` 有没有 `newImage:` 记录：
-- 没有 → 说明请求没经过 shim，检查 `--image-service-endpoint` 是否生效（`systemctl cat kubelet | grep image-service`），以及 kubelet 是否重启过。
-- 有 `newImage` 但仍失败 → 仓库里确实没有这个 manifest（shim 只能重写，不能造镜像）。用 `curl -u admin:passw0rd https://sealos.hub:5000/v2/<repo>/manifests/<tag>` 验证。
+**1. 提示 `缺少 sshpass`**
+集群分发需要 sshpass：`yum install -y sshpass`（离线包可放本地源）或改用 `--ssh-key` 免密。
 
-**2. 执行 `kubeadm upgrade` 后失效？**
-`99-*.conf` 不会被冲掉，但 `kubeadm` 可能重写 `10-kubeadm.conf`。重新跑一次 `./install.sh -y` 即可（幂等）。
+**2. 节点密码不一样怎么办？**
+分批装：`./install.sh --only 10.0.0.11 --ssh-pass A`，再来一次换 IP 和密码。
 
-**3. shim 挂了会怎样？**
-本节点所有镜像操作（拉取/查询）都会失败，Pod 起不来。所以 unit 里是 `Restart=always`，且 `force: true` 让它在 containerd 没起来时也能先启动。建议把 `systemctl is-active image-cri-shim` 纳入监控。
+**3. 装完 Pod 还是 ErrImagePull？**
+先看 `journalctl -u image-cri-shim` 有没有 `newImage:` 记录：没有 → kubelet 没重启或接线没生效；有但仍失败 → 仓库里确实没有该 manifest。
 
-**4. `crictl` 直连 containerd 查不到短名？**
-正常。`crictl` 默认直连 containerd，不走 shim。要测 shim 就显式指定 `-r/-i unix:///var/run/image-cri-shim.sock`。
+**4. 执行 `kubeadm upgrade` 后失效？**
+`99-*.conf` 不会被冲掉，但建议重跑 `./install.sh`（幂等，几秒完成）。
 
-**5. 支持 CRI-O / 其它运行时吗？**
-支持（shim 是 CRI 协议层代理），用 `--cri /var/run/crio/crio.sock` 指定即可。但 `containerRuntimeEndpoint` 仍指向运行时本身。
+**5. shim 挂了会怎样？**
+本节点镜像操作全失败。unit 是 `Restart=always`，且 `force: true` 让它不等 containerd 就绪先启动。建议监控 `systemctl is-active image-cri-shim`。
 
-**6. 非 amd64？**
-包里只有 linux/amd64 二进制。arm64 请自行替换 `bin/image-cri-shim`（从 sealos 集群镜像 `rootfs/cri/image-cri-shim` 或对应 release 取），脚本会校验架构并提示。
+**6. k3s / rke2？**
+它们没有独立 `kubelet.service`，脚本会直接报错退出。请把参数加进它们自己的配置：`kubelet-arg: ["image-service-endpoint=unix:///var/run/image-cri-shim.sock"]`。
 
-**7. k3s / rke2 能用吗？**
-它们的 kubelet 内嵌在 `k3s`/`rke2-server` 进程里，**没有独立的 `kubelet.service`**，本脚本会直接报错退出。这类发行版请手动把参数加进它们自己的配置：
-
-```yaml
-# /etc/rancher/k3s/config.yaml
-kubelet-arg:
-  - "image-service-endpoint=unix:///var/run/image-cri-shim.sock"
-```
-然后用 `--cri /run/k3s/containerd/containerd.sock` 只装 shim 本体（或手动按 README 的文件清单部署）。
+**7. arm 分支的二进制哪来的？**
+与 x86 同一份 sealos v5.0.1 源码（`cmd/image-cri-shim` + `staging/.../image-cri-shim`），`CGO_ENABLED=0 GOOS=linux GOARCH=arm64` 交叉编译，静态链接、无动态依赖。x86 分支用的是 sealos 官方构建的同版本二进制。
 
 ---
 
 ## 兼容性
 
-- OS：任何 systemd 的 Linux 发行版（已在 UnionTech OS Server 20 / Anolis 8 / CentOS 系验证形态）
+- OS：任何 systemd 的 Linux（UnionTech OS Server 20 / Anolis 8 / CentOS 系已验证）
 - Kubernetes：kubelet ≥ 1.20（`config` 方式要求 ≥ 1.24）
 - 运行时：containerd（默认）/ CRI-O
-- 架构：linux/amd64
-- 全程离线：不下载任何东西
+- 架构：linux/amd64、linux/arm64（分分支）
+- 全程离线
 
 ---
 
 ## 许可与来源
 
-- `bin/image-cri-shim` 来自 [labring/image-cri-shim](https://github.com/labring/image-cri-shim)（sealos 5.0.1 内置版本 `5.0.1-2b74a1281`），遵循 **Apache-2.0**。
-- 本仓库的安装/卸载/体检脚本为原创，同样以 Apache-2.0 发布。
+- 二进制来自 [labring/image-cri-shim](https://github.com/labring/image-cri-shim)（sealos 5.0.1，版本号 `5.0.1-2b74a1281`），**Apache-2.0**。
+- 安装/卸载/体检脚本为原创，同样 Apache-2.0。
 - 与上游无隶属关系，仅为离线部署封装。

@@ -1,49 +1,36 @@
 #!/usr/bin/env bash
 #
-# image-cri-shim 离线一键安装脚本
+# image-cri-shim 集群一键离线安装
 # ---------------------------------------------------------------
-# 适用：自建 Kubernetes（kubeadm / kubeasz / kubespray / 二进制 / k3s 等），
-#       节点上没有 sealos，因此没有 image-cri-shim 服务。
-# 作用：把 kubelet 的 --image-service-endpoint 指向本 shim，
-#       由 shim 把 yaml 里的短镜像名自动补全为私有仓库地址。
+# 1) 用 kubectl 列出集群所有节点的 IP（也可 --nodes 手工指定）
+# 2) 交互输入一次机器密码（所有节点相同；也可 --ssh-key 走免密）
+# 3) 逐台分发离线包并安装，最后打印汇总
 #
-# 用法： ./install.sh                 # 交互式安装
-#        ./install.sh -y              # 全默认值，无人值守
-#        ./install.sh --dry-run       # 只打印将要做什么
-#        ./install.sh --rollback      # 回滚到安装前
-#        ./install.sh -h              # 帮助
+# 不变更任何 kubelet 之外的组件；仓库地址/凭据已内置为
+#   http://sealos.hub:5000  admin:passw0rd
 #
-# 作者：打包脚本，二进制来自 labring/image-cri-shim (Apache-2.0)
-# ---------------------------------------------------------------
+# 用法： ./install.sh                 # 装到所有 Ready 节点
+#        ./install.sh --dry-run       # 全流程演练，不改系统
+#        ./install.sh --nodes 10.0.0.1,10.0.0.2
+#        ./install.sh --ssh-key /root/.ssh/id_rsa
+#
 set -Eeuo pipefail
 
-VERSION="1.0.0"
-SHIM_BIN_VERSION="5.0.1-2b74a1281"
-
-# ---------------- 默认值（都可用参数或环境变量覆盖） ----------------
-ADDRESS="${ADDRESS:-http://sealos.hub:5000}"   # 私有仓库地址
-AUTH="${AUTH:-}"                                # user:password，留空则不注入凭据
-CRI_SOCK="${CRI_SOCK:-}"                        # containerd/crio socket，留空自动探测
-SHIM_SOCK="${SHIM_SOCK:-/var/run/image-cri-shim.sock}"
-TIMEOUT="${TIMEOUT:-15m}"
-FORCE="${FORCE:-true}"
-DEBUG="${DEBUG:-false}"
-METHOD="${METHOD:-auto}"                        # auto|flag|config|both
-ASSUME_YES=0
-DRYRUN=0
-DO_ROLLBACK=0
-RESTART_KUBELET=1
-
-BIN_DIR="/usr/bin"
-CONF="/etc/image-cri-shim.yaml"
-UNIT="/etc/systemd/system/image-cri-shim.service"
-STATE_DIR="/var/lib/image-cri-shim"
-DROPIN="/etc/systemd/system/kubelet.service.d/99-image-cri-shim.conf"
-KUBELET_CONFIG="/var/lib/kubelet/config.yaml"
-
+VERSION="$(tr -d ' \n' < "$(dirname "${BASH_SOURCE[0]}")/VERSION" 2>/dev/null || echo 1.0.0)"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# ---------------- 输出 ----------------
+ADDRESS="${ADDRESS:-http://sealos.hub:5000}"
+AUTH="${AUTH:-admin:passw0rd}"
+
+SSH_USER="${SSH_USER:-root}"
+SSH_PORT="${SSH_PORT:-22}"
+SSH_PASS="${SSH_PASS:-}"
+SSH_KEY="${SSH_KEY:-}"
+NODES_OPT=""
+ONLY=""
+DRYRUN=0
+REMOTE_BASE="/tmp/image-cri-shim-offline"
+
 if [ -t 1 ]; then
   C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_B=$'\033[36m'; C_0=$'\033[0m'
 else
@@ -54,409 +41,221 @@ ok()   { printf '%s  ✔%s %s\n' "$C_G" "$C_0" "$*"; }
 warn() { printf '%s  ! %s%s\n' "$C_Y" "$C_0" "$*" >&2; }
 err()  { printf '%s  ✘ %s%s\n' "$C_R" "$C_0" "$*" >&2; }
 die()  { err "$*"; exit 1; }
-run()  { if [ "$DRYRUN" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
 
 usage() {
   cat <<EOF
-image-cri-shim 离线安装器 v${VERSION}  (shim 版本 ${SHIM_BIN_VERSION})
+image-cri-shim 集群一键安装器 v${VERSION}
 
-用法:
-  ./install.sh [选项]
+用法: ./install.sh [选项]
 
 选项:
-  -a, --address URL     私有镜像仓库地址          (默认 ${ADDRESS})
-  -u, --auth USER:PASS  仓库账号密码，留空表示不注入 (默认 空)
-      --cri PATH        容器运行时 socket          (默认 自动探测)
-      --shim-sock PATH  shim 监听 socket           (默认 ${SHIM_SOCK})
-      --timeout DUR     镜像操作超时               (默认 ${TIMEOUT})
-      --debug BOOL      shim 调试日志 true/false   (默认 ${DEBUG})
-      --method M        如何挂到 kubelet: flag|config|both|auto (默认 auto)
-      --no-restart-kubelet  改完不重启 kubelet（维护窗口用）
-  -y, --yes             全部使用默认值，不交互
-      --dry-run         只演示，不落盘
-      --rollback        回滚（等价于 uninstall.sh）
-  -h, --help            显示帮助
+      --nodes IP1,IP2     手工指定节点 IP（默认从 kubectl get nodes 获取）
+      --only  IP1,IP2     只在指定节点上装（与 --nodes 二选一）
+      --ssh-user USER     SSH 用户                      (默认 root)
+      --ssh-port PORT     SSH 端口                      (默认 22)
+      --ssh-pass PASS     SSH 密码（不给则交互输入；所有节点相同）
+      --ssh-key  PATH     用密钥免密登录（给了就不再问密码）
+  -a, --address URL       镜像仓库地址                  (默认 ${ADDRESS})
+  -u, --auth USER:PASS    仓库凭据                      (默认 admin:passw0rd)
+      --dry-run           演练模式，节点上只打印不落盘
+  -h, --help              显示帮助
 
-示例:
-  ./install.sh -a http://sealos.hub:5000 -u admin:passw0rd -y
-  ./install.sh --method both -y
+说明:
+  · 仓库地址与凭据已内置为 ${ADDRESS} / admin:passw0rd，一般直接用 ./install.sh
+  · 每个节点会重启一次 kubelet（约 10~30 秒），建议避开业务高峰
+  · 需要节点上已装 kubectl 的机器执行；或直接 --nodes 指定 IP
 EOF
 }
 
-# ---------------- 参数解析 ----------------
 while [ $# -gt 0 ]; do
   case "$1" in
-    -a|--address)  ADDRESS="${2:?}"; shift 2 ;;
-    -u|--auth)     AUTH="${2-}"; shift 2 ;;
-    --cri)         CRI_SOCK="${2:?}"; shift 2 ;;
-    --shim-sock)   SHIM_SOCK="${2:?}"; shift 2 ;;
-    --timeout)     TIMEOUT="${2:?}"; shift 2 ;;
-    --debug)       DEBUG="${2:?}"; shift 2 ;;
-    --method)      METHOD="${2:?}"; shift 2 ;;
-    --no-restart-kubelet) RESTART_KUBELET=0; shift ;;
-    -y|--yes)      ASSUME_YES=1; shift ;;
-    --dry-run)     DRYRUN=1; shift ;;
-    --rollback)    DO_ROLLBACK=1; shift ;;
-    -h|--help)     usage; exit 0 ;;
-    *)             die "未知参数: $1 （-h 看帮助）" ;;
+    --nodes)     NODES_OPT="${2:?}"; shift 2 ;;
+    --only)      ONLY="${2:?}"; shift 2 ;;
+    --ssh-user)  SSH_USER="${2:?}"; shift 2 ;;
+    --ssh-port)  SSH_PORT="${2:?}"; shift 2 ;;
+    --ssh-pass)  SSH_PASS="${2:?}"; shift 2 ;;
+    --ssh-key)   SSH_KEY="${2:?}"; shift 2 ;;
+    -a|--address) ADDRESS="${2:?}"; shift 2 ;;
+    -u|--auth)   AUTH="${2:?}"; shift 2 ;;
+    --dry-run)   DRYRUN=1; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    *)           die "未知参数: $1 （-h 看帮助）" ;;
   esac
 done
 
-case "$METHOD" in auto|flag|config|both) ;; *) die "--method 只能是 auto|flag|config|both" ;; esac
-
-# ---------------- 基础检查 ----------------
 [ "$(id -u)" = "0" ] || die "请用 root 运行"
-[ "$(uname -s)" = "Linux" ] || die "只支持 Linux"
+[ -f "$SELF_DIR/install-node.sh" ] || die "缺少 install-node.sh，包不完整"
+[ -f "$SELF_DIR/bin/image-cri-shim" ] || die "缺少 bin/image-cri-shim，包不完整"
 
-if [ "$DO_ROLLBACK" = 1 ]; then
-  exec "$SELF_DIR/uninstall.sh" ${ASSUME_YES:+-y}
+# ---------------- 1. 取节点 ----------------
+declare -a NAMES=() IPS=() STATES=()
+
+add_node() { # name ip state
+  NAMES+=("$1"); IPS+=("$2"); STATES+=("$3")
+}
+
+if [ -n "$NODES_OPT" ]; then
+  IFS=',' read -r -a _list <<< "$NODES_OPT"
+  for ip in "${_list[@]}"; do
+    ip="$(echo "$ip" | tr -d ' ')"
+    [ -n "$ip" ] && add_node "$ip" "$ip" "Unknown"
+  done
+else
+  command -v kubectl >/dev/null 2>&1 || die "本机没有 kubectl，请用 --nodes IP1,IP2 指定节点"
+  log "从集群读取节点列表: kubectl get nodes"
+  _raw="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.addresses[?(@.type=="InternalIP")].address}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null || true)"
+  if [ -z "$_raw" ]; then
+    _raw="$(kubectl get nodes -o wide 2>/dev/null | awk 'NR>1 && NF>5 {print $1"\t"$6"\t"$2}')"
+  fi
+  [ -n "$_raw" ] || die "kubectl get nodes 无输出，检查集群状态或改用 --nodes"
+  while IFS=$'\t' read -r n ip st; do
+    [ -z "${ip:-}" ] && continue
+    add_node "$n" "$ip" "${st:-Unknown}"
+  done <<< "$_raw"
 fi
 
-ARCH="$(uname -m)"
-case "$ARCH" in
-  x86_64|amd64) ;;
-  *) die "离线包内只有 amd64 二进制，当前是 ${ARCH}。请换对应架构的 image-cri-shim 放到 bin/ 下。" ;;
-esac
-
-command -v systemctl >/dev/null || die "没有 systemd，本脚本不适用"
-
-SRC_BIN="$SELF_DIR/bin/image-cri-shim"
-[ -f "$SRC_BIN" ] || die "缺少 bin/image-cri-shim"
-
-# ---------------- 交互 ----------------
-ask() { # ask <提示> <默认值> -> echo 结果
-  local prompt="$1" def="${2-}" ans=""
-  if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then printf '%s' "$def"; return; fi
-  if [ -n "$def" ]; then
-    read -r -p "  ${prompt} [${def}]: " ans || true
-    printf '%s' "${ans:-$def}"
-  else
-    read -r -p "  ${prompt}: " ans || true
-    printf '%s' "$ans"
-  fi
-}
-
-interactive() {
-  [ "$ASSUME_YES" = 1 ] && return 0
-  [ -t 0 ] || return 0
-  printf '\n%s================ image-cri-shim 安装向导 ================%s\n' "$C_B" "$C_0"
-  ADDRESS="$(ask "私有仓库地址" "$ADDRESS")"
-  AUTH="$(ask "仓库账号密码 user:pass（留空不注入）" "$AUTH")"
-  CRI_SOCK="$(ask "容器运行时 socket（留空自动探测）" "$CRI_SOCK")"
-  METHOD="$(ask "挂载方式 flag|config|both|auto" "$METHOD")"
-  printf '\n  仓库地址 : %s\n  凭据     : %s\n  CRI sock : %s\n  挂载方式 : %s\n  shim sock: %s\n' \
-    "$ADDRESS" "${AUTH:-<无>}" "${CRI_SOCK:-<自动>}" "$METHOD" "$SHIM_SOCK"
-  if [ "$DRYRUN" = 1 ]; then printf '  %s(dry-run)%s\n' "$C_Y" "$C_0"; fi
-  local go
-  go="$(ask "确认开始安装? [y/N]" "n")"
-  case "$go" in y|Y|yes|YES) ;; *) die "已取消" ;; esac
-}
-
-# ---------------- 探测 ----------------
-detect_cri() {
-  [ -n "$CRI_SOCK" ] && { [ -S "$CRI_SOCK" ] || die "指定的 CRI socket 不存在: $CRI_SOCK"; return; }
-  local c
-  for c in \
-    /run/containerd/containerd.sock \
-    /var/run/containerd/containerd.sock \
-    /run/k3s/containerd/containerd.sock \
-    /var/run/k3s/containerd/containerd.sock \
-    /run/rke2/containerd/containerd.sock \
-    /var/run/crio/crio.sock \
-    /run/crio/crio.sock
-  do
-    if [ -S "$c" ]; then CRI_SOCK="$c"; return; fi
+# --only 过滤
+if [ -n "$ONLY" ]; then
+  declare -a N2=() I2=() S2=()
+  IFS=',' read -r -a _only <<< "$ONLY"
+  for i in "${!IPS[@]}"; do
+    for o in "${_only[@]}"; do
+      o="$(echo "$o" | tr -d ' ')"
+      if [ "${IPS[$i]}" = "$o" ] || [ "${NAMES[$i]}" = "$o" ]; then
+        N2+=("${NAMES[$i]}"); I2+=("${IPS[$i]}"); S2+=("${STATES[$i]}")
+      fi
+    done
   done
-  die "找不到容器运行时 socket，请用 --cri 指定（如 --cri /run/containerd/containerd.sock）"
-}
+  NAMES=("${N2[@]}"); IPS=("${I2[@]}"); STATES=("${S2[@]}")
+fi
 
-KUBELET_UNIT=""
-unit_exists() { # unit_exists <name>  —— 不用 grep -q，避免 pipefail 下 SIGPIPE 误判
-  systemctl list-unit-files 2>/dev/null | awk -v u="$1" '$1==u{f=1} END{exit !f}'
-}
-detect_kubelet() {
-  local u
-  for u in kubelet.service kubelet; do
-    if unit_exists "$u"; then KUBELET_UNIT="$u"; break; fi
-  done
-  [ -n "$KUBELET_UNIT" ] || die "没找到 kubelet.service，确认 kubelet 由 systemd 托管"
-  systemctl cat "$KUBELET_UNIT" >/dev/null 2>&1 || die "读取 $KUBELET_UNIT 失败"
-}
+[ "${#IPS[@]}" -gt 0 ] || die "没有可安装的节点"
 
-kubelet_version() {
-  local v
-  v="$(kubelet --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)" || true
-  [ -n "$v" ] || v="$(kubectl version 2>/dev/null | grep -oE 'v1\.[0-9]+\.[0-9]+' | head -1)" || true
-  printf '%s' "${v:-v0.0.0}"
-}
+# ---------------- 2. 展示节点 ----------------
+printf '\n%s================ 待安装节点 (%d 台) ================%s\n' "$C_B" "${#IPS[@]}" "$C_0"
+printf '  %-22s %-16s %-8s\n' "NAME" "INTERNAL-IP" "READY"
+for i in "${!IPS[@]}"; do
+  printf '  %-22s %-16s %-8s\n' "${NAMES[$i]}" "${IPS[$i]}" "${STATES[$i]}"
+done
+printf '  仓库地址 : %s\n  仓库凭据 : %s\n  SSH 用户 : %s@%s\n' "$ADDRESS" "$AUTH" "$SSH_USER" "$SSH_PORT"
+[ "$DRYRUN" = 1 ] && printf '  %s模式: dry-run（节点上不改任何东西）%s\n' "$C_Y" "$C_0"
+echo
 
-# 取 kubelet 当前生效的 ExecStart（最后一条非空）
-kubelet_execstart() {
-  systemctl cat "$KUBELET_UNIT" 2>/dev/null \
-    | sed -n 's/^ExecStart=//p' \
-    | sed 's/^[[:space:]]*//' \
-    | grep -v '^$' | tail -1
-}
-
-# ---------------- 备份 ----------------
-BK=""
-backup_all() {
-  BK="$STATE_DIR/backup/$(date +%Y%m%d-%H%M%S)"
-  log "备份到 $BK"
-  run mkdir -p "$BK/kubelet.d"
-  [ -f "$CONF" ] && { run cp -a "$CONF" "$BK/image-cri-shim.yaml"; ok "备份 $CONF"; } || true
-  [ -f "$UNIT" ] && { run cp -a "$UNIT" "$BK/image-cri-shim.service"; ok "备份 $UNIT"; } || true
-  if [ -d /etc/systemd/system/kubelet.service.d ]; then
-    run cp -a /etc/systemd/system/kubelet.service.d/. "$BK/kubelet.d/" 2>/dev/null || true
+# ---------------- 3. 登录方式 ----------------
+USE_SSHPASS=0
+if [ -n "$SSH_KEY" ]; then
+  [ -f "$SSH_KEY" ] || die "密钥不存在: $SSH_KEY"
+  ok "使用密钥登录: $SSH_KEY"
+else
+  if [ -z "$SSH_PASS" ]; then
+    [ -t 0 ] || die "非交互环境请用 --ssh-pass 或 --ssh-key"
+    printf '  请输入所有节点的 %s 密码: ' "$SSH_USER"
+    read -r -s SSH_PASS
+    echo
+    [ -n "$SSH_PASS" ] || die "密码为空"
   fi
-  [ -f "$KUBELET_CONFIG" ] && { run cp -a "$KUBELET_CONFIG" "$BK/config.yaml"; ok "备份 $KUBELET_CONFIG"; } || true
-  [ -f "$SELF_DIR/bin/image-cri-shim" ] && [ -f "$BIN_DIR/image-cri-shim" ] \
-    && run cp -a "$BIN_DIR/image-cri-shim" "$BK/image-cri-shim.bin" || true
+  command -v sshpass >/dev/null 2>&1 || die "缺少 sshpass（离线源: yum install -y sshpass / apt install -y sshpass）"
+  USE_SSHPASS=1
+  ok "使用密码登录（sshpass）"
+fi
 
-  run mkdir -p "$STATE_DIR"
-  run bash -c "cat > '$STATE_DIR/install.state'" <<EOF
-BK=$BK
-METHOD=$METHOD
-CRI_SOCK=$CRI_SOCK
-SHIM_SOCK=$SHIM_SOCK
-ADDRESS=$ADDRESS
-DROPIN=$DROPIN
-KUBELET_UNIT=$KUBELET_UNIT
-KUBELET_CONFIG=$KUBELET_CONFIG
-TS=$(date -Is)
-EOF
-  ok "状态写入 $STATE_DIR/install.state"
-}
+SSH_OPTS=(-p "$SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR)
+SCP_OPTS=(-P "$SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR)
+[ -n "$SSH_KEY" ] && { SSH_OPTS+=(-i "$SSH_KEY"); SCP_OPTS+=(-i "$SSH_KEY"); }
+[ "$USE_SSHPASS" = 1 ] && SSH_OPTS+=(-o PreferredAuthentications=password -o PubkeyAuthentication=no)
+[ "$USE_SSHPASS" = 0 ] && SSH_OPTS+=(-o BatchMode=yes)
 
-# ---------------- 安装文件 ----------------
-install_bin() {
-  log "安装二进制 -> $BIN_DIR/image-cri-shim"
-  if [ "$DRYRUN" = 0 ]; then
-    install -m 0755 "$SRC_BIN" "$BIN_DIR/image-cri-shim"
-    if command -v restorecon >/dev/null 2>&1; then restorecon -F "$BIN_DIR/image-cri-shim" >/dev/null 2>&1 || true; fi
+do_ssh() { # do_ssh <ip> <remote-cmd...>
+  local ip="$1"; shift
+  if [ "$USE_SSHPASS" = 1 ]; then
+    sshpass -p "$SSH_PASS" ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "$@"
   else
-    printf '  [dry-run] install -m 0755 %s %s/image-cri-shim\n' "$SRC_BIN" "$BIN_DIR"
+    ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "$@"
   fi
-  local got
-  got="$("$SRC_BIN" -v 2>&1 | head -1)" || true
-  case "$got" in *image-cri-shim*) ok "包内二进制自检: $got" ;; *) die "包内二进制无法运行: ${got:-<空>}" ;; esac
 }
-
-write_config() {
-  log "写配置 -> $CONF"
-  local tmp
-  tmp="$(mktemp)"
-  cat >"$tmp" <<EOF
-# image-cri-shim config (generated by install.sh v${VERSION} at $(date -Is))
-shim: ${SHIM_SOCK}
-cri: ${CRI_SOCK}
-address: ${ADDRESS}
-force: ${FORCE}
-debug: ${DEBUG}
-timeout: ${TIMEOUT}
-EOF
-  if [ -n "$AUTH" ]; then printf 'auth: %s\n' "$AUTH" >>"$tmp"; fi
-  if [ "$DRYRUN" = 0 ]; then
-    install -m 0600 "$tmp" "$CONF"
+do_scp() { # do_scp <local> <ip> <remote>
+  if [ "$USE_SSHPASS" = 1 ]; then
+    sshpass -p "$SSH_PASS" scp "${SCP_OPTS[@]}" "$1" "${SSH_USER}@$2:$3"
   else
-    printf '  [dry-run] 写入 %s:\n' "$CONF"; sed 's/^/      /' "$tmp"
+    scp "${SCP_OPTS[@]}" "$1" "${SSH_USER}@$2:$3"
   fi
-  rm -f "$tmp"
 }
 
-write_unit() {
-  log "写 systemd unit -> $UNIT"
-  local tmp; tmp="$(mktemp)"
-  cat >"$tmp" <<EOF
-[Unit]
-Description=image-cri-shim (CRI image name rewrite proxy)
-Documentation=https://github.com/butaileng/image-cri-shim
-After=network-online.target
-Wants=network-online.target
+# ---------------- 4. 打包 ----------------
+TMPD="$(mktemp -d)"
+trap 'rm -rf "$TMPD"' EXIT
+PKG="$TMPD/pkg.tgz"
+log "打包离线包"
+tar --exclude='./.git' --exclude='./dist' --exclude='./*.tar.gz' \
+    -czf "$PKG" -C "$SELF_DIR" . 2>/dev/null || die "打包失败"
+ok "包大小: $(du -h "$PKG" | cut -f1)"
 
-[Service]
-Type=simple
-ExecStart=${BIN_DIR}/image-cri-shim -f ${CONF}
-Restart=always
-RestartSec=10
-StartLimitInterval=0
-LimitNOFILE=1048576
-LimitNPROC=infinity
-LimitCORE=infinity
-TasksMax=infinity
+LOCAL_IPS=" $(hostname -I 2>/dev/null || true) "
 
-[Install]
-WantedBy=multi-user.target
-EOF
-  if [ "$DRYRUN" = 0 ]; then install -m 0644 "$tmp" "$UNIT"; fi
-  rm -f "$tmp"
-}
+NODE_ARGS="-y -a $(printf '%q' "$ADDRESS") -u $(printf '%q' "$AUTH")"
+[ "$DRYRUN" = 1 ] && NODE_ARGS="$NODE_ARGS --dry-run"
 
-# ---------------- kubelet 接线 ----------------
-wire_flag() {
-  local ep="unix://${SHIM_SOCK}"
-  local cur; cur="$(kubelet_execstart || true)"
-  [ -n "$cur" ] || die "读不到 kubelet 的 ExecStart，请改用 --method config"
-
-  if systemctl cat "$KUBELET_UNIT" 2>/dev/null | grep -F -- "--image-service-endpoint=${ep}" >/dev/null; then
-    ok "kubelet 已经指向 $ep，跳过"
-    return
-  fi
-
-  # 去掉可能存在的旧 --image-service-endpoint
-  cur="$(printf '%s' "$cur" | sed -E 's#--image-service-endpoint=[^ ]*##g' | sed -E 's/[[:space:]]+/ /g; s/ $//')"
-
-  log "写 kubelet dropin -> $DROPIN"
-  local tmp; tmp="$(mktemp)"
-  cat >"$tmp" <<EOF
-# 由 image-cri-shim install.sh 生成；卸载请运行 uninstall.sh
-[Service]
-ExecStart=
-ExecStart=${cur} --image-service-endpoint=${ep}
-EOF
-  if [ "$DRYRUN" = 0 ]; then
-    mkdir -p "$(dirname "$DROPIN")"
-    install -m 0644 "$tmp" "$DROPIN"
-  else
-    printf '  [dry-run] 写入 %s:\n' "$DROPIN"; sed 's/^/      /' "$tmp"
-  fi
-  rm -f "$tmp"
-}
-
-wire_config() {
-  local ep="unix://${SHIM_SOCK}"
-  [ -f "$KUBELET_CONFIG" ] || { warn "没有 $KUBELET_CONFIG，跳过 config 方式"; return; }
-  if grep -qE "^[[:space:]]*imageServiceEndpoint[[:space:]]*:[[:space:]]*${ep}[[:space:]]*$" "$KUBELET_CONFIG"; then
-    ok "kubelet 配置文件已包含 imageServiceEndpoint，跳过"; return
-  fi
-  log "修改 kubelet 配置 -> $KUBELET_CONFIG"
-  if [ "$DRYRUN" = 1 ]; then
-    printf '  [dry-run] 在 %s 设置 imageServiceEndpoint: %s\n' "$KUBELET_CONFIG" "$ep"
-    return
-  fi
-  local tmp; tmp="$(mktemp)"
-  awk -v ep="$ep" '
-    BEGIN{done=0}
-    /^[[:space:]]*imageServiceEndpoint[[:space:]]*:/ {print "imageServiceEndpoint: " ep; done=1; next}
-    {print}
-    END{if(!done) print "imageServiceEndpoint: " ep}
-  ' "$KUBELET_CONFIG" >"$tmp"
-  cat "$tmp" >"$KUBELET_CONFIG"
-  rm -f "$tmp"
-  ok "已写入 imageServiceEndpoint: $ep"
-}
-
-restart_kubelet() {
-  if [ "$RESTART_KUBELET" = 0 ]; then
-    warn "--no-restart-kubelet：请自行 systemctl restart $KUBELET_UNIT 生效"
-    return
-  fi
-  log "重启 kubelet"
-  run systemctl daemon-reload
-  run systemctl restart "$KUBELET_UNIT"
-  local i
-  for i in $(seq 1 30); do
-    if systemctl is-active --quiet "$KUBELET_UNIT"; then ok "kubelet 已启动"; return; fi
-    sleep 1
-  done
-  warn "kubelet 30s 内未 active，请立即检查: systemctl status $KUBELET_UNIT"
-}
-
-start_shim() {
-  log "启动 image-cri-shim"
-  run systemctl daemon-reload
-  run systemctl enable image-cri-shim >/dev/null 2>&1 || true
-  run systemctl restart image-cri-shim
-  [ "$DRYRUN" = 1 ] && return 0
-  local i
-  for i in $(seq 1 20); do
-    if [ -S "$SHIM_SOCK" ]; then ok "shim socket 已就绪: $SHIM_SOCK"; return; fi
-    sleep 1
-  done
-  die "shim 20s 内没创建 $SHIM_SOCK，看日志: journalctl -u image-cri-shim -n 50 --no-pager"
-}
-
-verify() {
-  [ "$DRYRUN" = 1 ] && return 0
-  log "验证"
-  systemctl is-active --quiet image-cri-shim && ok "服务 active" || warn "服务不是 active"
-  [ -S "$SHIM_SOCK" ] && ok "socket 存在" || warn "socket 不存在"
-
-  if command -v crictl >/dev/null 2>&1; then
-    local n=0
-    n="$(crictl -r "unix://${SHIM_SOCK}" -i "unix://${SHIM_SOCK}" --timeout 10s images 2>/dev/null | wc -l)" || n=0
-    if [ "${n:-0}" -gt 1 ]; then ok "通过 shim 能列出镜像（$((n-1)) 个）"; else warn "通过 shim 列镜像失败，检查 journalctl -u image-cri-shim"; fi
-  else
-    warn "没装 crictl，跳过功能验证"
-  fi
-
-  local j=0
-  j="$(journalctl -u image-cri-shim -n 30 --no-pager 2>/dev/null | grep -c 'newImage')" || j=0
-  [ "${j:-0}" -gt 0 ] && ok "日志里已出现镜像名重写记录" || log "日志里暂无重写记录（等有 Pod 调度后会出现）"
-
+# ---------------- 5. 逐台安装 ----------------
+declare -a RES=()
+FAILED=0
+for i in "${!IPS[@]}"; do
+  name="${NAMES[$i]}"; ip="${IPS[$i]}"; st="${STATES[$i]}"
   echo
-  log "kubelet 生效参数："
-  systemctl cat "$KUBELET_UNIT" 2>/dev/null | grep -o -- '--image-service-endpoint=[^ "]*' | sort -u | sed 's/^/    /' || true
-  [ -f "$KUBELET_CONFIG" ] && grep -n 'imageServiceEndpoint' "$KUBELET_CONFIG" | sed 's/^/    /' || true
-}
+  printf '%s──────── [%d/%d] %s (%s) %s────────%s\n' "$C_B" "$((i+1))" "${#IPS[@]}" "$name" "$ip" "$C_0" ""
+  if [ "$st" != "True" ] && [ "$st" != "Unknown" ]; then
+    warn "节点状态是 ${st}，仍尝试安装"
+  fi
 
-summary() {
-  cat <<EOF
+  rc=1
+  if [[ "$LOCAL_IPS" == *" $ip "* ]]; then
+    log "本机节点，直接本地执行"
+    ( cd "$SELF_DIR" && ./install-node.sh ${NODE_ARGS} ) 2>&1 | sed 's/^/    /'
+    rc=${PIPESTATUS[0]}
+  else
+    log "分发到 $ip:$REMOTE_BASE"
+    do_ssh "$ip" "mkdir -p $REMOTE_BASE" >/dev/null 2>&1 || true
+    if do_scp "$PKG" "$ip" "$REMOTE_BASE/pkg.tgz" 2>&1 | sed 's/^/    /'; then
+      log "远程安装"
+      do_ssh "$ip" "set -e; rm -rf $REMOTE_BASE/x; mkdir -p $REMOTE_BASE/x; tar xzf $REMOTE_BASE/pkg.tgz -C $REMOTE_BASE/x; cd $REMOTE_BASE/x; chmod +x *.sh; ./install-node.sh ${NODE_ARGS}" 2>&1 | sed 's/^/    /'
+      rc=${PIPESTATUS[0]}
+      do_ssh "$ip" "rm -rf $REMOTE_BASE" >/dev/null 2>&1 || true
+    else
+      err "scp 失败，跳过 $ip"
+      rc=1
+    fi
+  fi
 
-${C_G}==================== 安装完成 ====================${C_0}
-  shim 二进制 : $BIN_DIR/image-cri-shim  ($SHIM_BIN_VERSION)
-  配置文件   : $CONF
-  服务单元   : $UNIT
-  kubelet 接线: $DROPIN
-                ${KUBELET_CONFIG}（如使用 config 方式）
-  备份/状态  : $BK
-                $STATE_DIR/install.state
+  if [ "$rc" = 0 ]; then
+    ok "$ip 安装成功"; RES+=("$name|$ip|OK")
+  else
+    err "$ip 安装失败 (rc=$rc)"; RES+=("$name|$ip|FAIL"); FAILED=$((FAILED+1))
+  fi
+done
 
-  常用命令：
-    systemctl status image-cri-shim
-    journalctl -u image-cri-shim -f
-    ./check.sh            # 体检
-    ./uninstall.sh        # 卸载并还原 kubelet
+# ---------------- 6. 汇总 ----------------
+printf '\n%s==================== 安装汇总 ====================%s\n' "$C_B" "$C_0"
+printf '  %-22s %-16s %s\n' "NAME" "IP" "RESULT"
+for r in "${RES[@]}"; do
+  IFS='|' read -r n ip rs <<< "$r"
+  if [ "$rs" = "OK" ]; then
+    printf '  %-22s %-16s %s✔%s\n' "$n" "$ip" "$C_G" "$C_0"
+  else
+    printf '  %-22s %-16s %s✘%s\n' "$n" "$ip" "$C_R" "$C_0"
+  fi
+done
 
-  注意：
-    1) 之后若执行 kubeadm upgrade 之类会重写 kubelet unit 的操作，
-       请重新运行 ./install.sh（幂等，会补回接线）。
-    2) shim 挂掉会导致本节点镜像操作失败，建议把
-       systemctl is-active image-cri-shim 加入监控。
+if [ "$FAILED" -gt 0 ]; then
+  printf '\n%s有 %d 台失败%s，登录对应机器看: journalctl -u image-cri-shim -n 80 --no-pager\n' "$C_R" "$FAILED" "$C_0"
+  exit 1
+fi
+
+cat <<EOF
+
+${C_G}全部 ${#IPS[@]} 台节点安装完成${C_0}
+  仓库: ${ADDRESS}  (${AUTH})
+  验证: ./check.sh                       # 当前机器体检
+        kubectl get pods -A -o wide      # 观察新 Pod 是否正常拉镜像
+  卸载: ./uninstall.sh                   # 同样的节点范围，逐台回滚
+
+  提示: kubeadm upgrade 之后重跑一次 ./install.sh 即可（幂等）。
 EOF
-}
-
-# ---------------- 主流程 ----------------
-main() {
-  printf '\n%simage-cri-shim 离线安装器 v%s%s（shim %s）\n' "$C_B" "$VERSION" "$C_0" "$SHIM_BIN_VERSION"
-  interactive
-  case "$METHOD" in auto|flag|config|both) ;; *) die "--method 只能是 auto|flag|config|both（收到: $METHOD）" ;; esac
-  detect_cri
-  detect_kubelet
-  ok "CRI socket : $CRI_SOCK"
-  ok "kubelet    : $KUBELET_UNIT  ($(kubelet_version))"
-  ok "挂载方式   : $METHOD"
-
-  case "$METHOD" in
-    auto)   METHOD=flag ;;
-    *) ;;
-  esac
-
-  backup_all
-  install_bin
-  write_config
-  write_unit
-  start_shim
-
-  case "$METHOD" in
-    flag)   wire_flag ;;
-    config) wire_config ;;
-    both)   wire_flag; wire_config ;;
-  esac
-
-  restart_kubelet
-  verify
-  summary
-}
-
-main "$@"
