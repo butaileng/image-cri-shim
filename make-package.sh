@@ -18,7 +18,7 @@ tar --exclude='./dist' --exclude='./.git' --exclude='./.github' \
     -czf "$OUT" \
     -C . \
     --transform "s,^\.,${NAME}," \
-    ./install.sh ./install-node.sh ./uninstall.sh ./uninstall-node.sh ./check.sh ./VERSION ./ARCH ./README.md ./bin ./conf
+    ./install.sh ./install-node.sh ./uninstall.sh ./uninstall-node.sh ./check.sh ./fix-registry.sh ./VERSION ./ARCH ./README.md ./LICENSE ./bin ./conf
 
 sha256sum "$OUT" > "${OUT}.sha256" 2>/dev/null || true
 

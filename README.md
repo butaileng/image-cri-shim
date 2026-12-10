@@ -28,6 +28,77 @@
 
 ---
 
+## 仓库是 HTTPS / Pod 拉不动镜像怎么办
+
+**关键事实**：`nerdctl pull --insecure-registry` 只是 nerdctl 自己的命令行开关。
+kubelet 拉镜像是走 CRI 调 containerd，**没有这个参数可用**，它只认 containerd 的配置。
+所以“手动 pull 能成功、Pod 一直 ImagePullBackOff”是必然的——必须把“走 HTTP / 跳过校验 / 信任 CA”
+写进 containerd 配置，并且**每台 node 都要写**。
+
+三种情况对应三种写法（都在 `/etc/containerd/certs.d/<host:port>/hosts.toml`）：
+
+```toml
+# ① 仓库是明文 HTTP
+server = "http://sealos.hub:5000"
+[host."http://sealos.hub:5000"]
+  capabilities = ["pull", "resolve", "push"]
+
+# ② 仓库是自签名 HTTPS（推荐装 CA，而不是跳过校验）
+server = "https://sealos.hub:5000"
+[host."https://sealos.hub:5000"]
+  capabilities = ["pull", "resolve", "push"]
+  ca = "/etc/containerd/certs.d/sealos.hub:5000/ca.crt"
+
+# ③ 仓库是 HTTPS 但拿不到 CA / 证书缺 IP SAN，只能跳过校验
+server = "https://sealos.hub:5000"
+[host."https://sealos.hub:5000"]
+  capabilities = ["pull", "resolve", "push"]
+  skip_verify = true
+```
+
+`certs.d` 是**拉取时动态读取**的，改完通常不用重启 containerd（脚本会实测，必要时才重启）。
+
+### 自动搞定：`fix-registry.sh`
+
+包内自带，会自己判断该用上面哪一种：
+
+```bash
+./fix-registry.sh                       # 自动探测 + 写入 + 实测
+./fix-registry.sh --dry-run             # 只看结论和将写入的内容
+./fix-registry.sh --registry 10.0.0.1:5000
+./fix-registry.sh --mode ca --ca /path/to/ca.crt   # 指定 CA
+./fix-registry.sh --mode skip           # 强制跳过校验
+./fix-registry.sh --mode off            # 什么都不做
+```
+
+它会：探测 http/https（可信/自签名/明文/不通）→ 写 `hosts.toml`（必要时自动从服务端抓取 CA）
+→ 用“拉一个不存在的镜像”实测传输层（报 `not found` 就算通了）→ 装 CA 仍失败则自动回退 `skip_verify`。
+
+**已经内置到安装流程**：`install.sh` / `install-node.sh` 默认会跑一遍（`--registry-tls auto`），
+不想让它动 containerd 配置就加 `--no-registry-fix`。
+
+### 更彻底的做法：把 CA 装进系统信任库
+
+这样 nerdctl / crictl / docker / 其它工具全都信任，不依赖 certs.d：
+
+```bash
+# RHEL / CentOS / 麒麟 / UOS
+cp ca.crt /etc/pki/ca-trust/source/anchors/sealos.hub.crt && update-ca-trust
+# Debian / Ubuntu
+cp ca.crt /usr/local/share/ca-certificates/sealos.hub.crt && update-ca-certificates
+```
+
+### 验证
+
+```bash
+# 报 not found / manifest unknown 就说明 TLS/HTTP 已通（只是镜像名不存在）
+nerdctl -n k8s.io pull sealos.hub:5000/probe-nonexistent:v0
+# 真机端到端
+kubectl run t --image=sealos.hub:5000/<某个真实镜像>:<tag> --restart=Never
+```
+
+---
+
 ## 快速开始（集群一键）
 
 在**任意一台能执行 `kubectl` 的节点**上：
@@ -76,6 +147,8 @@ cd image-cri-shim-offline-1.1.0-amd64
 | `--ssh-user` / `--ssh-port` | SSH 用户/端口 | `root` / `22` |
 | `--ssh-pass PASS` | 直接给密码（不给则交互输入） | 交互 |
 | `--ssh-key PATH` | 用密钥免密 | 无 |
+| `--registry-tls M` | 节点仓库连通修复：`auto`/`http`/`ca`/`skip`/`off` | `auto` |
+| `--no-registry-fix` | 不碰 containerd 的仓库配置 | 关 |
 | `--dry-run` | 全程演练，节点上不落盘 | 关 |
 | `-a` / `-u` | 覆盖仓库地址 / 凭据 | 已内置 |
 

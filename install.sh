@@ -29,6 +29,7 @@ SSH_KEY="${SSH_KEY:-}"
 NODES_OPT=""
 ONLY=""
 DRYRUN=0
+REGISTRY_TLS="${REGISTRY_TLS:-auto}"
 REMOTE_BASE="/tmp/image-cri-shim-offline"
 
 if [ -t 1 ]; then
@@ -55,6 +56,7 @@ image-cri-shim 集群一键安装器 v${VERSION}
       --ssh-port PORT     SSH 端口                      (默认 22)
       --ssh-pass PASS     SSH 密码（不给则交互输入；所有节点相同）
       --ssh-key  PATH     用密钥免密登录（给了就不再问密码）
+      --registry-tls M    节点上仓库连通修复: auto|http|ca|skip|off (默认 auto)
   -a, --address URL       镜像仓库地址                  (默认 ${ADDRESS})
   -u, --auth USER:PASS    仓库凭据                      (默认 admin:passw0rd)
       --dry-run           演练模式，节点上只打印不落盘
@@ -75,6 +77,8 @@ while [ $# -gt 0 ]; do
     --ssh-port)  SSH_PORT="${2:?}"; shift 2 ;;
     --ssh-pass)  SSH_PASS="${2:?}"; shift 2 ;;
     --ssh-key)   SSH_KEY="${2:?}"; shift 2 ;;
+    --registry-tls) REGISTRY_TLS="${2:?}"; shift 2 ;;
+    --no-registry-fix) REGISTRY_TLS=off; shift ;;
     -a|--address) ADDRESS="${2:?}"; shift 2 ;;
     -u|--auth)   AUTH="${2:?}"; shift 2 ;;
     --dry-run)   DRYRUN=1; shift ;;
@@ -192,7 +196,7 @@ ok "包大小: $(du -h "$PKG" | cut -f1)"
 
 LOCAL_IPS=" $(hostname -I 2>/dev/null || true) "
 
-NODE_ARGS="-y -a $(printf '%q' "$ADDRESS") -u $(printf '%q' "$AUTH")"
+NODE_ARGS="-y -a $(printf '%q' "$ADDRESS") -u $(printf '%q' "$AUTH") --registry-tls $(printf '%q' "$REGISTRY_TLS")"
 [ "$DRYRUN" = 1 ] && NODE_ARGS="$NODE_ARGS --dry-run"
 
 # ---------------- 5. 逐台安装 ----------------
