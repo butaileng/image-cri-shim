@@ -10,6 +10,14 @@ VER="$(tr -d ' \n' < VERSION)"
 NAME="image-cri-shim-offline-${VER}-$(tr -d " \n" < ARCH)"
 OUT="dist/${NAME}.tar.gz"
 
+# 架构自检：bin 的 ELF machine 必须和 ARCH 一致，避免打错包
+ARCH="$(tr -d ' \n' < ARCH)"
+MACH="$(od -An -tx1 -j18 -N2 bin/image-cri-shim | tr -d ' \n')"
+case "$MACH:$ARCH" in
+  3e00:amd64|b700:arm64) echo "arch check: $ARCH OK" ;;
+  *) echo "!! bin/image-cri-shim 架构($MACH) 与 ARCH($ARCH) 不一致，拒绝打包" >&2; exit 1 ;;
+esac
+
 mkdir -p dist
 rm -f "$OUT"
 

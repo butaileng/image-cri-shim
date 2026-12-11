@@ -42,7 +42,7 @@ usage() {
       --mode M               auto|http|ca|skip|off  (默认 auto)
       --ca PATH              指定 CA 文件（HTTPS 自签名时）
       --auth USER:PASS       同时把仓库凭据写进 containerd
-      --host-ip IP           若仓库域名解析不到，自动写入 /etc/hosts
+      --host-ip IP           仓库 IP（默认自动从 /etc/hosts 的 registry/git/master/nfs 推断）
       --certs-d DIR          certs.d 目录           (默认 /etc/containerd/certs.d)
       --no-restart           不重启 containerd（默认按需重启）
       --quiet                安静模式
@@ -75,19 +75,63 @@ PORT="${REGISTRY##*:}"; [ "$PORT" = "$REGISTRY" ] && PORT=443
 REGISTRY_AUTH="${REGISTRY_AUTH:-}"
 REGISTRY_IP="${REGISTRY_IP:-}"
 CONTAINERD_CFG="${CONTAINERD_CFG:-/etc/containerd/config.toml}"
+HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
 NEED_RESTART=0
 
 # ---------- 前置：域名 / certs.d / 凭据 ----------
+# 从 /etc/hosts 推断仓库 IP：优先 registry，其次 git、master*、nfs
+detect_registry_ip() {
+  [ -n "$REGISTRY_IP" ] && { printf '%s' "$REGISTRY_IP"; return 0; }
+  case "$HOST" in
+    *[!0-9.]*) : ;;          # 不是纯 IP，才需要推断
+    *) return 0 ;;
+  esac
+  local key ip
+  for key in registry git master nfs; do
+    ip="$(awk -v k="$key" '
+      /^[[:space:]]*#/ { next }
+      NF >= 2 {
+        for (i = 2; i <= NF; i++) {
+          if ($i == k || (k == "master" && $i ~ /^master[0-9]*$/)) { print $1; exit }
+        }
+      }' "$HOSTS_FILE" 2>/dev/null)"
+    [ -n "$ip" ] && { printf '%s' "$ip"; return 0; }
+  done
+  return 0
+}
+
 ensure_hosts() {
-  [ -n "$REGISTRY_IP" ] || return 0
-  if getent hosts "$HOST" >/dev/null 2>&1; then
-    ok "$HOST 已可解析: $(getent hosts "$HOST" | awk '{print $1}' | head -1)"; return 0
+  case "$HOST" in
+    *[!0-9.]*) : ;;                       # 域名，需要能解析
+    *) return 0 ;;                        # 直接用的 IP，跳过
+  esac
+
+  local cur ip
+  cur="$(getent hosts "$HOST" 2>/dev/null | awk '{print $1}' | head -1)"
+  ip="$(detect_registry_ip)"
+
+  if [ -n "$cur" ]; then
+    if [ -n "$ip" ] && [ "$cur" != "$ip" ]; then
+      warn "$HOST 解析到 $cur，但 $HOSTS_FILE 里 registry/git/master/nfs 是 $ip，请确认是否指错"
+    fi
+    ok "$HOST 已可解析: $cur"
+    return 0
   fi
-  log "$HOST 解析不到，写入 /etc/hosts: $REGISTRY_IP $HOST"
-  if [ "$DRYRUN" = 1 ]; then printf '  [dry-run] echo "%s\t%s" >> /etc/hosts\n' "$REGISTRY_IP" "$HOST"; return 0; fi
-  cp -a /etc/hosts "/etc/hosts.bak-$(date +%s)"
-  printf '%s\t%s\n' "$REGISTRY_IP" "$HOST" >> /etc/hosts
-  getent hosts "$HOST" >/dev/null 2>&1 && ok "$HOST 已可解析" || warn "写入后仍解析不到，请检查 /etc/hosts"
+
+  if [ -z "$ip" ]; then
+    warn "$HOST 解析不到，且 $HOSTS_FILE 里找不到 registry/git/master/nfs 的 IP；请用 --host-ip 指定"
+    return 1
+  fi
+
+  log "$HOST 解析不到，按 $HOSTS_FILE 的 registry/git/master/nfs 推断 IP=$ip，写入"
+  if [ "$DRYRUN" = 1 ]; then
+    printf '  [dry-run] 追加一行: %s\t%s\n' "$ip" "$HOST"
+    return 0
+  fi
+  cp -a "$HOSTS_FILE" "$HOSTS_FILE.bak-$(date +%s)"
+  printf '%s\t%s\n' "$ip" "$HOST" >>"$HOSTS_FILE"
+  cur="$(getent hosts "$HOST" 2>/dev/null | awk '{print $1}' | head -1)"
+  [ -n "$cur" ] && ok "$HOST -> $cur" || warn "写入后仍解析不到，请检查 $HOSTS_FILE"
 }
 
 # containerd 没有 config_path 时，certs.d 里的 hosts.toml 根本不会被读取

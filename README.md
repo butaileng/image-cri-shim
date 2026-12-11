@@ -79,11 +79,15 @@ server = "https://sealos.hub:5000"
 ./fix-registry.sh --mode ca --ca /path/to/ca.crt   # 指定 CA
 ./fix-registry.sh --mode skip           # 强制跳过校验
 ./fix-registry.sh --mode off            # 什么都不做
-./fix-registry.sh --host-ip 10.0.0.1    # 域名解析不到时自动写 /etc/hosts
+./fix-registry.sh --host-ip 10.0.0.1    # 手动指定仓库 IP（不指定则自动从 /etc/hosts 推断）
 ./fix-registry.sh --auth admin:passw0rd # 顺带把仓库凭据写进 containerd
 ```
 
-它会：探测 http/https（可信/自签名/明文/不通）→ 写 `hosts.toml`（必要时自动从服务端抓取 CA）
+其中“仓库 IP”的推断规则：先看 `/etc/hosts` 里别名为 `registry` 的行，其次 `git`、`master*`、`nfs`
+（这几行是平台部署模板写进去的，例如 `172.17.100.241 master01 git registry`），
+`sealos.hub` 解析不到时自动补一行；也可以用 `--host-ip` 覆盖。
+
+它会：先确认 `config_path`、主机名解析、仓库凭据 → 探测 http/https（可信/自签名/明文/不通）→ 写 `hosts.toml`（必要时自动从服务端抓取 CA）
 → 用“拉一个不存在的镜像”实测传输层（报 `not found` 就算通了）→ 装 CA 仍失败则自动回退 `skip_verify`。
 
 **已经内置到安装流程**：`install.sh` / `install-node.sh` 默认会跑一遍（`--registry-tls auto`），
