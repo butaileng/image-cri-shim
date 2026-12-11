@@ -34,7 +34,22 @@ err(){ printf '%s  ✘ %s%s\n' "$C_R" "$C_0" "$*" >&2; }
 die(){ err "$*"; exit 1; }
 run(){ if [ "$DRYRUN" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
 
-usage(){ sed -n '2,20p' "$0"; }
+usage() {
+  cat <<'EOF'
+用法: fix-registry.sh [选项]
+
+      --registry HOST:PORT   仓库地址              (默认 sealos.hub:5000)
+      --mode M               auto|http|ca|skip|off  (默认 auto)
+      --ca PATH              指定 CA 文件（HTTPS 自签名时）
+      --auth USER:PASS       同时把仓库凭据写进 containerd
+      --host-ip IP           若仓库域名解析不到，自动写入 /etc/hosts
+      --certs-d DIR          certs.d 目录           (默认 /etc/containerd/certs.d)
+      --no-restart           不重启 containerd（默认按需重启）
+      --quiet                安静模式
+      --dry-run              只打印，不改系统
+  -h, --help                 显示帮助
+EOF
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,6 +57,8 @@ while [ $# -gt 0 ]; do
     --mode)     MODE="${2:?}"; shift 2 ;;
     --ca)       CA_FILE="${2:?}"; shift 2 ;;
     --certs-d)  CERTS_D="${2:?}"; shift 2 ;;
+    --auth)     REGISTRY_AUTH="${2:?}"; shift 2 ;;
+    --host-ip)  REGISTRY_IP="${2:?}"; shift 2 ;;
     --no-restart) DO_RESTART=0; shift ;;
     --quiet)    QUIET=1; shift ;;
     --dry-run)  DRYRUN=1; shift ;;
@@ -55,6 +72,66 @@ case "$MODE" in auto|http|ca|skip|off) ;; *) die "--mode 只能是 auto|http|ca|
 
 HOST="${REGISTRY%%:*}"
 PORT="${REGISTRY##*:}"; [ "$PORT" = "$REGISTRY" ] && PORT=443
+REGISTRY_AUTH="${REGISTRY_AUTH:-}"
+REGISTRY_IP="${REGISTRY_IP:-}"
+CONTAINERD_CFG="${CONTAINERD_CFG:-/etc/containerd/config.toml}"
+NEED_RESTART=0
+
+# ---------- 前置：域名 / certs.d / 凭据 ----------
+ensure_hosts() {
+  [ -n "$REGISTRY_IP" ] || return 0
+  if getent hosts "$HOST" >/dev/null 2>&1; then
+    ok "$HOST 已可解析: $(getent hosts "$HOST" | awk '{print $1}' | head -1)"; return 0
+  fi
+  log "$HOST 解析不到，写入 /etc/hosts: $REGISTRY_IP $HOST"
+  if [ "$DRYRUN" = 1 ]; then printf '  [dry-run] echo "%s\t%s" >> /etc/hosts\n' "$REGISTRY_IP" "$HOST"; return 0; fi
+  cp -a /etc/hosts "/etc/hosts.bak-$(date +%s)"
+  printf '%s\t%s\n' "$REGISTRY_IP" "$HOST" >> /etc/hosts
+  getent hosts "$HOST" >/dev/null 2>&1 && ok "$HOST 已可解析" || warn "写入后仍解析不到，请检查 /etc/hosts"
+}
+
+# containerd 没有 config_path 时，certs.d 里的 hosts.toml 根本不会被读取
+ensure_certs_d() {
+  command -v containerd >/dev/null 2>&1 || { warn "没有 containerd，跳过 certs.d 检查"; return 0; }
+  local cur
+  cur="$(containerd config dump 2>/dev/null | awk '/io\.containerd\.grpc\.v1\.cri"\.registry\]/{f=1} f && /config_path *=/{gsub(/.*config_path *= *"|".*/,""); print; exit}')"
+  if [ "$cur" = "$CERTS_D" ]; then ok "containerd 已启用 certs.d ($CERTS_D)"; return 0; fi
+  log "containerd 的 config_path 是 \"${cur}\"（未启用 certs.d），hosts.toml 会被忽略"
+  [ -f "$CONTAINERD_CFG" ] || { warn "找不到 $CONTAINERD_CFG，请手动设置 config_path=\"$CERTS_D\""; return 1; }
+  if [ "$DRYRUN" = 1 ]; then
+    printf '  [dry-run] 在 %s 设置 config_path = "%s"，然后重启 containerd\n' "$CONTAINERD_CFG" "$CERTS_D"
+    NEED_RESTART=1; return 0
+  fi
+  local bk="$CONTAINERD_CFG.bak-$(date +%s)"
+  cp -a "$CONTAINERD_CFG" "$bk"
+  sed -i "/\[plugins.\"io.containerd.grpc.v1.cri\".registry\]/,/config_path/ s|config_path *= *\"[^\"]*\"|config_path = \"$CERTS_D\"|" "$CONTAINERD_CFG"
+  if containerd config dump >/dev/null 2>&1; then
+    ok "已设置 config_path=$CERTS_D（备份: $bk）"; NEED_RESTART=1
+  else
+    warn "改后配置校验失败，已回滚"; cp -a "$bk" "$CONTAINERD_CFG"; return 1
+  fi
+}
+
+write_containerd_auth() {
+  [ -n "$REGISTRY_AUTH" ] || return 0
+  local u="${REGISTRY_AUTH%%:*}" p="${REGISTRY_AUTH#*:}"
+  if containerd config dump 2>/dev/null | grep -q "registry.configs.\"$REGISTRY\".auth"; then
+    ok "containerd 已有 $REGISTRY 的凭据"; return 0
+  fi
+  [ -f "$CONTAINERD_CFG" ] || return 0
+  if [ "$DRYRUN" = 1 ]; then
+    printf '  [dry-run] 在 %s 追加 registry.configs."%s".auth\n' "$CONTAINERD_CFG" "$REGISTRY"; return 0
+  fi
+  cp -a "$CONTAINERD_CFG" "$CONTAINERD_CFG.bak-$(date +%s)" 2>/dev/null || true
+  cat >>"$CONTAINERD_CFG" <<EOF
+
+[plugins."io.containerd.grpc.v1.cri".registry.configs."$REGISTRY".auth]
+  username = "$u"
+  password = "$p"
+EOF
+  if containerd config dump >/dev/null 2>&1; then ok "已写入 $REGISTRY 的仓库凭据"; NEED_RESTART=1
+  else warn "写入凭据后配置校验失败，请检查 $CONTAINERD_CFG"; fi
+}
 
 DIR="$CERTS_D/$REGISTRY"
 TOML="$DIR/hosts.toml"
@@ -73,19 +150,29 @@ probe() {
 }
 
 # 从服务端抓证书链，取最后一张当 CA
-grab_ca() {
-  local out
-  out="$(mktemp)"
-  timeout 10 openssl s_client -connect "$REGISTRY" -servername "$HOST" -showcerts </dev/null >"$out" 2>/dev/null || true
-  awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' "$out" \
-    | awk 'BEGIN{n=0} /BEGIN CERT/{n++} {buf[n]=buf[n] $0 "\n"} END{if(n>0) printf "%s", buf[n]}' >"$DIR/ca.crt"
-  rm -f "$out"
-  [ -s "$DIR/ca.crt" ]
+grab_ca() { # $1 = 输出文件（默认 $DIR/ca.crt）
+  local out="${1:-$DIR/ca.crt}" tmp
+  tmp="$(mktemp)"
+  timeout 10 openssl s_client -connect "$REGISTRY" -servername "$HOST" -showcerts </dev/null >"$tmp" 2>/dev/null || true
+  mkdir -p "$(dirname "$out")"
+  awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' "$tmp" \
+    | awk 'BEGIN{n=0} /BEGIN CERT/{n++} {buf[n]=buf[n] $0 "\n"} END{if(n>0) printf "%s", buf[n]}' >"$out"
+  rm -f "$tmp"
+  [ -s "$out" ]
 }
 
 emit() { # emit <hosts.toml 内容>
   if [ "$DRYRUN" = 1 ]; then printf '  [dry-run] 将写入 %s：\n' "$TOML"; printf '%s\n' "$1" | sed 's/^/      /'
   else printf '%s\n' "$1" >"$TOML"; chmod 0644 "$TOML"; fi
+}
+
+# CA 是否覆盖当前主机名（SAN / CN）。Go 要求 SAN，缺失即视为不覆盖
+ca_covers_host() {
+  local f="$1" san
+  [ -s "$f" ] || return 1
+  san="$(openssl x509 -in "$f" -noout -ext subjectAltName 2>/dev/null || true)"
+  echo "$san" | grep -qiE "DNS:$HOST([, ]|$)|IP Address:$HOST([, ]|$)" && return 0
+  return 1
 }
 
 write_http() {
@@ -148,6 +235,10 @@ if [ "$MODE" = "off" ]; then
   exit 0
 fi
 
+ensure_hosts
+ensure_certs_d
+write_containerd_auth
+
 DETECTED="$(probe)"
 case "$MODE" in
   auto) : ;;
@@ -170,14 +261,27 @@ case "$DETECTED" in
       write_https skip
     else
       log "仓库是 HTTPS 自签名，尝试安装 CA"
+      caf="$DIR/ca.crt"
       if [ -n "$CA_FILE" ]; then
         [ -f "$CA_FILE" ] || die "CA 文件不存在: $CA_FILE"
-        [ "$DRYRUN" = 0 ] && { cp -f "$CA_FILE" "$DIR/ca.crt"; chmod 0644 "$DIR/ca.crt"; }
+        if [ "$DRYRUN" = 0 ]; then cp -f "$CA_FILE" "$DIR/ca.crt"; chmod 0644 "$DIR/ca.crt"; fi
+        caf="$CA_FILE"
         ok "使用指定 CA: $CA_FILE"
+      elif [ "$DRYRUN" = 1 ]; then
+        caf="$(mktemp)"
+        if grab_ca "$caf"; then ok "（dry-run）已取到服务端证书"; else warn "未能取到证书"; fi
       else
-        [ "$DRYRUN" = 0 ] && { if grab_ca; then ok "已从服务端抓取 CA: $DIR/ca.crt"; else warn "未能抓取证书链"; fi; }
+        if grab_ca; then ok "已从服务端抓取证书: $DIR/ca.crt"; else warn "未能抓取证书链"; fi
       fi
-      write_https ca
+
+      if [ -s "$caf" ] && ! ca_covers_host "$caf"; then
+        warn "证书 SAN 不覆盖 $HOST（$(openssl x509 -in "$caf" -noout -ext subjectAltName 2>/dev/null | tail -1 | tr -d ' ')），只能 skip_verify"
+        [ "$DRYRUN" = 0 ] && rm -f "$DIR/ca.crt"
+        write_https skip
+      else
+        write_https ca
+      fi
+      [ "$DRYRUN" = 1 ] && rm -f "$caf"
     fi
     ;;
   dead)
@@ -187,6 +291,11 @@ esac
 
 # ---------- 最终验证（certs.d 是拉取时动态读取的，通常无需重启 containerd） ----------
 if [ "$DRYRUN" = 1 ]; then exit 0; fi
+
+if [ "$NEED_RESTART" = 1 ] && [ "$DO_RESTART" = 1 ]; then
+  log "配置有变更，重启 containerd 使其生效"
+  restart_containerd
+fi
 
 if ! command -v nerdctl >/dev/null 2>&1; then
   warn "没有 nerdctl，跳过拉取验证（可用 crictl pull 自行验证）"

@@ -77,8 +77,16 @@ if [ "$ASSUME_YES" = 0 ] && [ -t 0 ]; then
   case "$a" in y|Y|yes|YES) ;; *) echo "已取消"; exit 0 ;; esac
 fi
 
+LOCAL_IPS=" $(hostname -I 2>/dev/null || true) "
+NEED_SSH=0
+for _ip in "${IPS[@]}"; do
+  [[ "$LOCAL_IPS" == *" $_ip "* ]] || NEED_SSH=1
+done
+
 USE_SSHPASS=0
-if [ -n "$SSH_KEY" ]; then
+if [ "$NEED_SSH" = 0 ]; then
+  ok "全部节点都是本机，无需 SSH 登录"
+elif [ -n "$SSH_KEY" ]; then
   [ -f "$SSH_KEY" ] || die "密钥不存在: $SSH_KEY"
 else
   if [ -z "$SSH_PASS" ]; then
@@ -103,7 +111,6 @@ TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
 PKG="$TMPD/pkg.tgz"
 tar --exclude='./.git' --exclude='./dist' -czf "$PKG" -C "$SELF_DIR" . || die "打包失败"
 
-LOCAL_IPS=" $(hostname -I 2>/dev/null || true) "
 NODE_ARGS="-y"; [ "$PURGE" = 1 ] && NODE_ARGS="$NODE_ARGS --purge"
 
 FAILED=0

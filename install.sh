@@ -30,6 +30,7 @@ NODES_OPT=""
 ONLY=""
 DRYRUN=0
 REGISTRY_TLS="${REGISTRY_TLS:-auto}"
+REGISTRY_IP="${REGISTRY_IP:-}"
 REMOTE_BASE="/tmp/image-cri-shim-offline"
 
 if [ -t 1 ]; then
@@ -57,6 +58,7 @@ image-cri-shim 集群一键安装器 v${VERSION}
       --ssh-pass PASS     SSH 密码（不给则交互输入；所有节点相同）
       --ssh-key  PATH     用密钥免密登录（给了就不再问密码）
       --registry-tls M    节点上仓库连通修复: auto|http|ca|skip|off (默认 auto)
+      --registry-ip IP    仓库 IP（域名解析不到时各节点自动写 /etc/hosts）
   -a, --address URL       镜像仓库地址                  (默认 ${ADDRESS})
   -u, --auth USER:PASS    仓库凭据                      (默认 admin:passw0rd)
       --dry-run           演练模式，节点上只打印不落盘
@@ -78,6 +80,7 @@ while [ $# -gt 0 ]; do
     --ssh-pass)  SSH_PASS="${2:?}"; shift 2 ;;
     --ssh-key)   SSH_KEY="${2:?}"; shift 2 ;;
     --registry-tls) REGISTRY_TLS="${2:?}"; shift 2 ;;
+    --registry-ip)  REGISTRY_IP="${2:?}"; shift 2 ;;
     --no-registry-fix) REGISTRY_TLS=off; shift ;;
     -a|--address) ADDRESS="${2:?}"; shift 2 ;;
     -u|--auth)   AUTH="${2:?}"; shift 2 ;;
@@ -146,8 +149,16 @@ printf '  仓库地址 : %s\n  仓库凭据 : %s\n  SSH 用户 : %s@%s\n' "$ADDR
 echo
 
 # ---------------- 3. 登录方式 ----------------
+LOCAL_IPS=" $(hostname -I 2>/dev/null || true) "
+NEED_SSH=0
+for _ip in "${IPS[@]}"; do
+  [[ "$LOCAL_IPS" == *" $_ip "* ]] || NEED_SSH=1
+done
+
 USE_SSHPASS=0
-if [ -n "$SSH_KEY" ]; then
+if [ "$NEED_SSH" = 0 ]; then
+  ok "全部节点都是本机，无需 SSH 登录"
+elif [ -n "$SSH_KEY" ]; then
   [ -f "$SSH_KEY" ] || die "密钥不存在: $SSH_KEY"
   ok "使用密钥登录: $SSH_KEY"
 else
@@ -194,9 +205,8 @@ tar --exclude='./.git' --exclude='./dist' --exclude='./*.tar.gz' \
     -czf "$PKG" -C "$SELF_DIR" . 2>/dev/null || die "打包失败"
 ok "包大小: $(du -h "$PKG" | cut -f1)"
 
-LOCAL_IPS=" $(hostname -I 2>/dev/null || true) "
-
-NODE_ARGS="-y -a $(printf '%q' "$ADDRESS") -u $(printf '%q' "$AUTH") --registry-tls $(printf '%q' "$REGISTRY_TLS")"
+NODE_ARGS="-y -a $(printf '%q' "$ADDRESS") -u $(printf '%q' "$AUTH") --registry-tls $(printf '%q' "$REGISTRY_TLS")\
+  $( [ -n "$REGISTRY_IP" ] && printf -- '--registry-ip %q' "$REGISTRY_IP" )"
 [ "$DRYRUN" = 1 ] && NODE_ARGS="$NODE_ARGS --dry-run"
 
 # ---------------- 5. 逐台安装 ----------------

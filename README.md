@@ -58,6 +58,16 @@ server = "https://sealos.hub:5000"
 
 `certs.d` 是**拉取时动态读取**的，改完通常不用重启 containerd（脚本会实测，必要时才重启）。
 
+⚠️ **前提**：containerd 必须开启 `config_path`，否则上面这些文件**根本不会被读取**——这是最常见的“写了没效果”：
+
+```toml
+# /etc/containerd/config.toml
+[plugins."io.containerd.grpc.v1.cri".registry]
+  config_path = "/etc/containerd/certs.d"     # ← 空字符串等于关闭
+```
+
+改这一行**必须重启 containerd**（脚本会自动检查、修改、重启）。
+
 ### 自动搞定：`fix-registry.sh`
 
 包内自带，会自己判断该用上面哪一种：
@@ -69,6 +79,8 @@ server = "https://sealos.hub:5000"
 ./fix-registry.sh --mode ca --ca /path/to/ca.crt   # 指定 CA
 ./fix-registry.sh --mode skip           # 强制跳过校验
 ./fix-registry.sh --mode off            # 什么都不做
+./fix-registry.sh --host-ip 10.0.0.1    # 域名解析不到时自动写 /etc/hosts
+./fix-registry.sh --auth admin:passw0rd # 顺带把仓库凭据写进 containerd
 ```
 
 它会：探测 http/https（可信/自签名/明文/不通）→ 写 `hosts.toml`（必要时自动从服务端抓取 CA）
@@ -148,6 +160,7 @@ cd image-cri-shim-offline-1.1.0-amd64
 | `--ssh-pass PASS` | 直接给密码（不给则交互输入） | 交互 |
 | `--ssh-key PATH` | 用密钥免密 | 无 |
 | `--registry-tls M` | 节点仓库连通修复：`auto`/`http`/`ca`/`skip`/`off` | `auto` |
+| `--registry-ip IP` | 仓库 IP；节点上 `sealos.hub` 解析不到时自动写 `/etc/hosts` | 不写 |
 | `--no-registry-fix` | 不碰 containerd 的仓库配置 | 关 |
 | `--dry-run` | 全程演练，节点上不落盘 | 关 |
 | `-a` / `-u` | 覆盖仓库地址 / 凭据 | 已内置 |
@@ -217,6 +230,16 @@ crictl -r $S -i $S inspecti nginx:1.24.0
 
 **3. 装完 Pod 还是 ErrImagePull？**
 先看 `journalctl -u image-cri-shim` 有没有 `newImage:` 记录：没有 → kubelet 没重启或接线没生效；有但仍失败 → 仓库里确实没有该 manifest。
+
+**3.5 `certs.d/*/hosts.toml` 写了却没用？**
+九成是 containerd 的 `config_path` 为空（等于没开 certs.d）。执行：
+
+```bash
+containerd config dump | grep -A2 'cri"\.registry'
+#   config_path = ""            ← 有问题，应为 /etc/containerd/certs.d
+```
+
+修完要重启 containerd。`fix-registry.sh` 已经会自动检测并处理这一点。
 
 **4. 执行 `kubeadm upgrade` 后失效？**
 `99-*.conf` 不会被冲掉，但建议重跑 `./install.sh`（幂等，几秒完成）。

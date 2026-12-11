@@ -30,6 +30,7 @@ FORCE="${FORCE:-true}"
 DEBUG="${DEBUG:-false}"
 METHOD="${METHOD:-auto}"                        # auto|flag|config|both
 REGISTRY_TLS="${REGISTRY_TLS:-auto}"            # auto|http|ca|skip|off  仓库不通时的自动修复
+REGISTRY_IP="${REGISTRY_IP:-}"                  # 仓库 IP（解析不到时写入 /etc/hosts）
 ASSUME_YES=0
 DRYRUN=0
 DO_ROLLBACK=0
@@ -95,6 +96,7 @@ while [ $# -gt 0 ]; do
     --debug)       DEBUG="${2:?}"; shift 2 ;;
     --method)      METHOD="${2:?}"; shift 2 ;;
     --registry-tls) REGISTRY_TLS="${2:?}"; shift 2 ;;
+    --registry-ip)  REGISTRY_IP="${2:?}"; shift 2 ;;
     --no-registry-fix) REGISTRY_TLS=off; shift ;;
     --no-restart-kubelet) RESTART_KUBELET=0; shift ;;
     -y|--yes)      ASSUME_YES=1; shift ;;
@@ -387,7 +389,10 @@ fix_registry() {
     warn "缺少 fix-registry.sh，跳过仓库连通修复"; return 0
   fi
   log "检查仓库连通性并自动修复: $reg (mode=$REGISTRY_TLS)"
-  if ! "$SELF_DIR/fix-registry.sh" --registry "$reg" --mode "$REGISTRY_TLS" --quiet $extra; then
+  local hostarg=""
+  [ -n "$REGISTRY_IP" ] && hostarg="--host-ip $REGISTRY_IP"
+  if ! "$SELF_DIR/fix-registry.sh" --registry "$reg" --mode "$REGISTRY_TLS" \
+        --auth "$AUTH" $hostarg --quiet $extra; then
     warn "仓库连通修复失败：Pod 拉镜像可能仍失败，可手动跑 ./fix-registry.sh --registry $reg -h"
   fi
 }
