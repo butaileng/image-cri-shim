@@ -107,7 +107,7 @@ ensure_hosts() {
   esac
 
   local cur ip
-  cur="$(getent hosts "$HOST" 2>/dev/null | awk '{print $1}' | head -1)"
+  cur="$(getent hosts "$HOST" 2>/dev/null | awk '{print $1}' | head -1 || true)"
   ip="$(detect_registry_ip)"
 
   if [ -n "$cur" ]; then
@@ -130,7 +130,7 @@ ensure_hosts() {
   fi
   cp -a "$HOSTS_FILE" "$HOSTS_FILE.bak-$(date +%s)"
   printf '%s\t%s\n' "$ip" "$HOST" >>"$HOSTS_FILE"
-  cur="$(getent hosts "$HOST" 2>/dev/null | awk '{print $1}' | head -1)"
+  cur="$(getent hosts "$HOST" 2>/dev/null | awk '{print $1}' | head -1 || true)"
   [ -n "$cur" ] && ok "$HOST -> $cur" || warn "写入后仍解析不到，请检查 $HOSTS_FILE"
 }
 

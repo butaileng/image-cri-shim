@@ -52,7 +52,7 @@ if [ -n "$NODES_OPT" ]; then
 else
   command -v kubectl >/dev/null 2>&1 || die "本机没有 kubectl，请用 --nodes IP1,IP2"
   _raw="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}' 2>/dev/null || true)"
-  [ -n "$_raw" ] || _raw="$(kubectl get nodes -o wide 2>/dev/null | awk 'NR>1 && NF>5 {print $1"\t"$6}')"
+  [ -n "$_raw" ] || _raw="$(kubectl get nodes -o wide 2>/dev/null | awk 'NR>1 && NF>5 {print $1"\t"$6}' || true)"
   while IFS=$'\t' read -r n ip; do [ -n "${ip:-}" ] && { NAMES+=("$n"); IPS+=("$ip"); }; done <<< "$_raw"
 fi
 

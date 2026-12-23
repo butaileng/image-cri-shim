@@ -120,7 +120,7 @@ else
   log "从集群读取节点列表: kubectl get nodes"
   _raw="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.addresses[?(@.type=="InternalIP")].address}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null || true)"
   if [ -z "$_raw" ]; then
-    _raw="$(kubectl get nodes -o wide 2>/dev/null | awk 'NR>1 && NF>5 {print $1"\t"$6"\t"$2}')"
+    _raw="$(kubectl get nodes -o wide 2>/dev/null | awk 'NR>1 && NF>5 {print $1"\t"$6"\t"$2}' || true)"
   fi
   [ -n "$_raw" ] || die "kubectl get nodes 无输出，检查集群状态或改用 --nodes"
   while IFS=$'\t' read -r n ip st; do
