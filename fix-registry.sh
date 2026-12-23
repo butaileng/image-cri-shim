@@ -156,6 +156,30 @@ ensure_certs_d() {
   fi
 }
 
+# 仅 hosts.toml 的 skip_verify 在部分 containerd 版本/路径下不生效，
+# 同时把 CRI 的 insecure_skip_verify 写进 config.toml 做双保险
+write_containerd_tls_skip() {
+  [ -f "$CONTAINERD_CFG" ] || return 0
+  if containerd config dump 2>/dev/null | grep -q "registry.configs.\"$REGISTRY\".tls"; then
+    ok "containerd 已有 $REGISTRY 的 tls 配置"; return 0
+  fi
+  if [ "$DRYRUN" = 1 ]; then
+    printf '  [dry-run] 在 %s 追加 registry.configs."%s".tls (insecure_skip_verify = true)\n' "$CONTAINERD_CFG" "$REGISTRY"
+    return 0
+  fi
+  cp -a "$CONTAINERD_CFG" "$CONTAINERD_CFG.bak-$(date +%s)" 2>/dev/null || true
+  cat >>"$CONTAINERD_CFG" <<EOF
+
+[plugins."io.containerd.grpc.v1.cri".registry.configs."$REGISTRY".tls]
+  insecure_skip_verify = true
+EOF
+  if containerd config dump >/dev/null 2>&1; then
+    ok "已写入 $REGISTRY 的 insecure_skip_verify (config.toml)"; NEED_RESTART=1
+  else
+    warn "写入 tls 后配置校验失败，请检查 $CONTAINERD_CFG"
+  fi
+}
+
 write_containerd_auth() {
   [ -n "$REGISTRY_AUTH" ] || return 0
   local u="${REGISTRY_AUTH%%:*}" p="${REGISTRY_AUTH#*:}"
@@ -263,7 +287,16 @@ restart_containerd() {
 # 只要报的是 not found / manifest unknown / unauthorized 就说明 TLS/HTTP 已通
 transport_ok() {
   local out
-  out="$(timeout 60 nerdctl -n k8s.io pull "${REGISTRY}/probe-nonexistent:v0" 2>&1 || true)"
+  if command -v crictl >/dev/null 2>&1; then
+    out="$(timeout 60 crictl pull "${REGISTRY}/probe-nonexistent:v0" 2>&1 || true)"
+    # crictl 自身不可用（未配置 endpoint 等）时退回 nerdctl
+    case "$out" in
+      *"not found"*|*"manifest unknown"*|*"x509"*|*"tls:"*|*"HTTP response to HTTPS"*) ;;
+      *) out="$(timeout 60 nerdctl -n k8s.io pull "${REGISTRY}/probe-nonexistent:v0" 2>&1 || true)" ;;
+    esac
+  else
+    out="$(timeout 60 nerdctl -n k8s.io pull "${REGISTRY}/probe-nonexistent:v0" 2>&1 || true)"
+  fi
   case "$out" in
     *x509*|*"tls:"*|*"server gave HTTP response to HTTPS"*|*"connection refused"*|*"i/o timeout"*|*"no such host"*)
       echo "$out" | tail -2 >&2; return 1 ;;
@@ -303,6 +336,7 @@ case "$DETECTED" in
     if [ "$MODE" = "skip" ]; then
       log "按要求写 HTTPS + skip_verify"
       write_https skip
+      write_containerd_tls_skip
     else
       log "仓库是 HTTPS 自签名，尝试安装 CA"
       caf="$DIR/ca.crt"
@@ -322,6 +356,7 @@ case "$DETECTED" in
         warn "证书 SAN 不覆盖 $HOST（$(openssl x509 -in "$caf" -noout -ext subjectAltName 2>/dev/null | tail -1 | tr -d ' ')），只能 skip_verify"
         [ "$DRYRUN" = 0 ] && rm -f "$DIR/ca.crt"
         write_https skip
+        write_containerd_tls_skip
       else
         write_https ca
       fi
@@ -341,22 +376,23 @@ if [ "$NEED_RESTART" = 1 ] && [ "$DO_RESTART" = 1 ]; then
   restart_containerd
 fi
 
-if ! command -v nerdctl >/dev/null 2>&1; then
-  warn "没有 nerdctl，跳过拉取验证（可用 crictl pull 自行验证）"
+if ! command -v nerdctl >/dev/null 2>&1 && ! command -v crictl >/dev/null 2>&1; then
+  warn "没有 nerdctl/crictl，跳过拉取验证"
 else
   if transport_ok; then
-    ok "验证通过：containerd 已能与该仓库正常握手（未重启 containerd）"
+    ok "验证通过：containerd 已能与该仓库正常握手"
   else
     warn "当前还没生效，重启 containerd 再试"
     restart_containerd
     if transport_ok; then
       ok "验证通过：重启 containerd 后握手正常"
     else
-      if grep -q 'skip_verify' "$TOML" 2>/dev/null; then
+      if grep -q 'skip_verify' "$TOML" 2>/dev/null || containerd config dump 2>/dev/null | grep -q 'insecure_skip_verify = true'; then
         err "验证失败：即使跳过证书校验仍拉不通，请检查仓库地址/网络/认证"
       else
         warn "装 CA 仍失败（可能证书缺少 IP SAN 或链不全），回退为 skip_verify"
         write_https skip
+        write_containerd_tls_skip
         restart_containerd
         if transport_ok; then ok "已回退 skip_verify，验证通过"; else err "仍然失败，请检查仓库与网络"; exit 1; fi
       fi
