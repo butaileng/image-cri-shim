@@ -58,6 +58,13 @@ err()  { printf '%s  ✘ %s%s\n' "$C_R" "$C_0" "$*" >&2; }
 die()  { err "$*"; exit 1; }
 run()  { if [ "$DRYRUN" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
 
+on_err() {
+  local rc=$?
+  err "第 ${LINENO} 行失败 (rc=$rc): ${BASH_COMMAND}"
+  exit "$rc"
+}
+trap on_err ERR
+
 usage() {
   cat <<EOF
 image-cri-shim 单节点安装器 v${VERSION}  (shim 版本 ${SHIM_BIN_VERSION})
@@ -171,7 +178,7 @@ detect_cri() {
   do
     if [ -S "$c" ]; then CRI_SOCK="$c"; return; fi
   done
-  die "找不到容器运行时 socket，请用 --cri 指定（如 --cri /run/containerd/containerd.sock）"
+  die "找不到容器运行时 socket：containerd 可能没起来（systemctl status containerd），或用 --cri 指定（如 --cri /run/containerd/containerd.sock）"
 }
 
 KUBELET_UNIT=""
