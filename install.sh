@@ -44,6 +44,14 @@ warn() { printf '%s  ! %s%s\n' "$C_Y" "$C_0" "$*" >&2; }
 err()  { printf '%s  ✘ %s%s\n' "$C_R" "$C_0" "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
+# 任何非预期失败都打印出来；没有这段时 set -e 会静默退出（排查很痛苦）
+on_err() {
+  local rc=$?
+  err "第 ${LINENO} 行失败 (rc=$rc): ${BASH_COMMAND}"
+  exit "$rc"
+}
+trap on_err ERR
+
 usage() {
   cat <<EOF
 image-cri-shim 集群一键安装器 v${VERSION}
@@ -205,9 +213,11 @@ tar --exclude='./.git' --exclude='./dist' --exclude='./*.tar.gz' \
     -czf "$PKG" -C "$SELF_DIR" . 2>/dev/null || die "打包失败"
 ok "包大小: $(du -h "$PKG" | cut -f1)"
 
-NODE_ARGS="-y -a $(printf '%q' "$ADDRESS") -u $(printf '%q' "$AUTH") --registry-tls $(printf '%q' "$REGISTRY_TLS")\
-  $( [ -n "$REGISTRY_IP" ] && printf -- '--registry-ip %q' "$REGISTRY_IP" )"
-[ "$DRYRUN" = 1 ] && NODE_ARGS="$NODE_ARGS --dry-run"
+NODE_ARGS="-y -a $(printf '%q' "$ADDRESS") -u $(printf '%q' "$AUTH") --registry-tls $(printf '%q' "$REGISTRY_TLS")"
+# 注意：不能写成 $( [ -n ... ] && printf ... )，条件不成立时命令替换返回 1，
+# 在 set -e 下会让整个赋值失败并静默退出（v1.3.0/1.3.1 的 bug）
+if [ -n "$REGISTRY_IP" ]; then NODE_ARGS="$NODE_ARGS --registry-ip $(printf '%q' "$REGISTRY_IP")"; fi
+if [ "$DRYRUN" = 1 ]; then NODE_ARGS="$NODE_ARGS --dry-run"; fi
 
 # ---------------- 5. 逐台安装 ----------------
 declare -a RES=()
