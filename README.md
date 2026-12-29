@@ -161,7 +161,7 @@ cd image-cri-shim-offline-1.1.0-amd64
 | `--nodes IP1,IP2` | 手工指定节点 | 从 kubectl 取 |
 | `--only IP1,IP2` | 只处理其中几台 | 全部 |
 | `--ssh-user` / `--ssh-port` | SSH 用户/端口 | `root` / `22` |
-| `--ssh-pass PASS` | 直接给密码（不给则交互输入） | 交互 |
+| `--ssh-pass PASS` | SSH 密码 | **`Edu@9527`**（内置默认，无需交互） |
 | `--ssh-key PATH` | 用密钥免密 | 无 |
 | `--registry-tls M` | 节点仓库连通修复：`auto`/`http`/`ca`/`skip`/`off` | `auto` |
 | `--registry-ip IP` | 仓库 IP；节点上 `sealos.hub` 解析不到时自动写 `/etc/hosts` | 不写 |

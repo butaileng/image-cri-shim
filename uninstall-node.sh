@@ -14,6 +14,13 @@ set -Eeuo pipefail
 
 ASSUME_YES=0
 PURGE=0
+
+on_err() {
+  local rc=$?
+  echo "  ✘ 第 ${LINENO} 行失败 (rc=$rc): ${BASH_COMMAND}" >&2
+  exit "$rc"
+}
+trap on_err ERR
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME_YES=1; shift ;;
