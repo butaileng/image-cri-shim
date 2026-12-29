@@ -11,7 +11,7 @@ set -Eeuo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SSH_USER="${SSH_USER:-root}"
 SSH_PORT="${SSH_PORT:-22}"
-SSH_PASS="${SSH_PASS:-}"
+SSH_PASS="${SSH_PASS:-Edu@9527}"   # 集群固定密码
 SSH_KEY="${SSH_KEY:-}"
 NODES_OPT=""
 ONLY=""
@@ -26,6 +26,13 @@ ok(){ printf '%s  ✔%s %s\n' "$C_G" "$C_0" "$*"; }
 warn(){ printf '%s  ! %s%s\n' "$C_Y" "$C_0" "$*" >&2; }
 err(){ printf '%s  ✘ %s%s\n' "$C_R" "$C_0" "$*" >&2; }
 die(){ err "$*"; exit 1; }
+
+on_err() {
+  local rc=$?
+  err "第 ${LINENO} 行失败 (rc=$rc): ${BASH_COMMAND}"
+  exit "$rc"
+}
+trap on_err ERR
 
 while [ $# -gt 0 ]; do
   case "$1" in

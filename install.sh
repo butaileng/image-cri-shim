@@ -24,7 +24,7 @@ AUTH="${AUTH:-admin:passw0rd}"
 
 SSH_USER="${SSH_USER:-root}"
 SSH_PORT="${SSH_PORT:-22}"
-SSH_PASS="${SSH_PASS:-}"
+SSH_PASS="${SSH_PASS:-Edu@9527}"   # 集群固定密码，默认直接可用，无需交互
 SSH_KEY="${SSH_KEY:-}"
 NODES_OPT=""
 ONLY=""
@@ -63,7 +63,7 @@ image-cri-shim 集群一键安装器 v${VERSION}
       --only  IP1,IP2     只在指定节点上装（与 --nodes 二选一）
       --ssh-user USER     SSH 用户                      (默认 root)
       --ssh-port PORT     SSH 端口                      (默认 22)
-      --ssh-pass PASS     SSH 密码（不给则交互输入；所有节点相同）
+      --ssh-pass PASS     SSH 密码（默认 Edu@9527，所有节点相同）
       --ssh-key  PATH     用密钥免密登录（给了就不再问密码）
       --registry-tls M    节点上仓库连通修复: auto|http|ca|skip|off (默认 auto)
       --registry-ip IP    仓库 IP（域名解析不到时各节点自动写 /etc/hosts）

@@ -34,6 +34,13 @@ err(){ printf '%s  ✘ %s%s\n' "$C_R" "$C_0" "$*" >&2; }
 die(){ err "$*"; exit 1; }
 run(){ if [ "$DRYRUN" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
 
+on_err() {
+  local rc=$?
+  err "第 ${LINENO} 行失败 (rc=$rc): ${BASH_COMMAND}"
+  exit "$rc"
+}
+trap on_err ERR
+
 usage() {
   cat <<'EOF'
 用法: fix-registry.sh [选项]
